@@ -450,6 +450,7 @@ export default function DensityMap({
           primaryOnly &&
           !(
             a.id === a.objectId &&
+            !a.crossTransect &&
             (!dropFalseNegatives ||
               !(a.source ?? '').includes('false-negative'))
           )

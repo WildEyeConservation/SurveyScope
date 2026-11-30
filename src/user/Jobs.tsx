@@ -16,7 +16,11 @@ import { useNavigate } from 'react-router-dom';
 import { GlobalContext, UserContext } from '../Context';
 import PageHeader from '../PageHeader';
 import { Schema } from '../amplify/client-schema';
+import { canLinkHerds } from '../crossTransect';
+import { herdModels } from '../herd-linker/herdLinkData';
+import { isOpen } from '../herd-linker/linkHerd';
 import IndividualIdProgress from '../individual-id/IndividualIdProgress';
+import { fetchAllPaginatedResults } from '../utils';
 import ProjectProgress from './ProjectProgress';
 
 const STORAGE_KEYS = {
@@ -40,6 +44,17 @@ type Project = {
   queues: Schema['Queue']['type'][];
 };
 
+type LinkerJob = {
+  jobId: string;
+  projectId: string;
+  projectName: string;
+  organizationId: string;
+  organizationName: string;
+  name: string;
+  kind: 'chainLinker' | 'herdLinker';
+  remaining?: number;
+};
+
 export default function Jobs() {
   const {
     myMembershipHook: userProjectMembershipHook,
@@ -53,16 +68,8 @@ export default function Jobs() {
   const [jobsRemaining, setJobsRemaining] = useState<Record<string, string>>(
     {},
   );
-  const [individualIdJobs, setIndividualIdJobs] = useState<
-    {
-      jobId: string;
-      projectId: string;
-      projectName: string;
-      organizationId: string;
-      organizationName: string;
-      name: string;
-    }[]
-  >([]);
+  const [individualIdJobs, setIndividualIdJobs] = useState<LinkerJob[]>([]);
+  const [herdLinkJobs, setHerdLinkJobs] = useState<LinkerJob[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const hasLoadedRef = useRef(false);
   const [takingJob, setTakingJob] = useState(false);
@@ -228,14 +235,7 @@ export default function Jobs() {
 
     async function getIndividualIdJobs() {
       if (cancelled) return;
-      const entries: {
-        jobId: string;
-        projectId: string;
-        projectName: string;
-        organizationId: string;
-        organizationName: string;
-        name: string;
-      }[] = [];
+      const entries: LinkerJob[] = [];
       await Promise.all(
         activeProjects.map(async (project) => {
           try {
@@ -254,6 +254,7 @@ export default function Jobs() {
                   organizationId: project.organization.id,
                   organizationName: project.organization.name,
                   name: job.name,
+                  kind: 'chainLinker',
                 });
               }
             }
@@ -264,6 +265,57 @@ export default function Jobs() {
       );
       if (cancelled) return;
       setIndividualIdJobs(entries);
+    }
+
+    async function getHerdLinkJobs() {
+      if (cancelled || !canLinkHerds()) return;
+      const models = herdModels(client);
+      const entries: LinkerJob[] = [];
+      await Promise.all(
+        activeProjects.map(async (project) => {
+          try {
+            const { data } = await models.HerdLinkJob.herdLinkJobsByProjectId(
+              { projectId: project.id },
+              { selectionSet: ['id', 'name', 'status', 'totalCandidates'] },
+            );
+            for (const job of data || []) {
+              if (job.status !== 'active') continue;
+              const candidates = await fetchAllPaginatedResults(
+                models.HerdLinkCandidate.herdLinkCandidatesByJobId,
+                { jobId: job.id, selectionSet: ['status'] },
+              );
+              const remaining = candidates.filter(isOpen).length;
+              if (
+                remaining === 0 &&
+                candidates.length >= (job.totalCandidates ?? Infinity)
+              ) {
+                const completed = await models.HerdLinkJob.update({
+                  id: job.id,
+                  status: 'completed',
+                }).then(
+                  ({ data }) => data?.status === 'completed',
+                  () => false,
+                );
+                if (completed) continue;
+              }
+              entries.push({
+                jobId: job.id,
+                projectId: project.id,
+                projectName: project.name,
+                organizationId: project.organization.id,
+                organizationName: project.organization.name,
+                name: job.name,
+                kind: 'herdLinker',
+                remaining,
+              });
+            }
+          } catch (e) {
+            console.warn('Failed to load Herd Linker jobs', project.id, e);
+          }
+        }),
+      );
+      if (cancelled) return;
+      setHerdLinkJobs(entries);
     }
 
     async function getJobsRemaining() {
@@ -301,6 +353,7 @@ export default function Jobs() {
       // Individual ID jobs do not use SQS, so a failed or slow queue-count
       // request must not block their initial load or subsequent refreshes.
       void getIndividualIdJobs();
+      void getHerdLinkJobs();
       void getJobsRemaining().catch((e) =>
         console.warn('Failed to refresh queue counts', e),
       );
@@ -594,7 +647,7 @@ export default function Jobs() {
         })
         .filter((item) => item !== null),
     ),
-    ...individualIdJobs
+    ...[...individualIdJobs, ...herdLinkJobs]
       .filter((job) => {
         const searchLower = search.toLowerCase();
         const matchesOrganization =
@@ -604,7 +657,10 @@ export default function Jobs() {
           job.projectName.toLowerCase().includes(searchLower) ||
           job.organizationName.toLowerCase().includes(searchLower) ||
           job.name.toLowerCase().includes(searchLower) ||
-          'individual id'.includes(searchLower);
+          (job.kind === 'herdLinker'
+            ? 'herd linker'
+            : 'individual id'
+          ).includes(searchLower);
         return matchesOrganization && matchesSearch;
       })
       .map((job) => {
@@ -639,7 +695,8 @@ export default function Jobs() {
                       marginBottom: '0px',
                     }}
                   >
-                    Type: ChainLinker
+                    Type:{' '}
+                    {job.kind === 'herdLinker' ? 'Herd Linker' : 'ChainLinker'}
                   </p>
                 </div>
               </div>
@@ -648,7 +705,15 @@ export default function Jobs() {
                 style={{ maxWidth: '600px', width: '100%' }}
               >
                 <div className='grow'>
-                  <IndividualIdProgress projectId={job.projectId} />
+                  {job.kind === 'herdLinker' ? (
+                    <span className='text-sm text-muted-foreground'>
+                      {job.remaining === 1
+                        ? '1 herd left to check'
+                        : `${job.remaining ?? 0} herds left to check`}
+                    </span>
+                  ) : (
+                    <IndividualIdProgress projectId={job.projectId} />
+                  )}
                 </div>
                 <Button
                   size={compactMode ? 'sm' : undefined}
@@ -656,10 +721,14 @@ export default function Jobs() {
                   variant='primary'
                   disabled={takingJob}
                   onClick={() =>
-                    handleTakeIndividualIdJob({
-                      jobId: job.jobId,
-                      projectId: job.projectId,
-                    })
+                    job.kind === 'herdLinker'
+                      ? navigate(
+                          `/surveys/${job.projectId}/herd-linker/${job.jobId}`,
+                        )
+                      : handleTakeIndividualIdJob({
+                          jobId: job.jobId,
+                          projectId: job.projectId,
+                        })
                   }
                   style={{ whiteSpace: 'nowrap' }}
                 >

@@ -300,6 +300,9 @@ const schema = a
         oov: a.boolean(),
         // Outside the survey area even when its image is inside.
         outsideBoundary: a.boolean(),
+        herdId: a.id(),
+        // A later sighting of a herd already counted on an earlier transect.
+        crossTransect: a.boolean(),
         objectId: a.id(),
         object: a.belongsTo('Object', 'objectId'),
         reviewCatId: a.string(),
@@ -321,6 +324,7 @@ const schema = a
           .sortKeys(['setId'])
           .queryField('annotationsByImageIdAndSetId'),
         index('objectId').queryField('annotationsByObjectId'),
+        index('herdId').queryField('annotationsByHerdId'),
         index('categoryId').queryField('annotationsByCategoryId'),
       ]),
     LocationAnnotationCount: a
@@ -825,6 +829,73 @@ const schema = a
       .secondaryIndexes((index) => [
         index('jobId').queryField('individualIdTransectsByJobId'),
         index('projectId').queryField('individualIdTransectsByProjectId'),
+      ]),
+    // mainTransectId is the transect of the first sighting.
+    Herd: a
+      .model({
+        projectId: a.id().required(),
+        annotationSetId: a.id().required(),
+        categoryId: a.id().required(),
+        mainTransectId: a.id().required(),
+        // Members still pointing here belong to that herd.
+        mergedIntoHerdId: a.id(),
+        linkedBy: a.string(),
+        group: a.string(),
+      })
+      .authorization((allow) => [allow.group('sysadmin'), allow.groupDefinedIn('group')]),
+    HerdLinkJob: a
+      .model({
+        projectId: a.id().required(),
+        annotationSetId: a.id().required(),
+        categoryId: a.id().required(),
+        name: a.string().required(),
+        status: a.string().default('active'),
+        totalCandidates: a.integer().default(0),
+        group: a.string(),
+      })
+      .authorization((allow) => [allow.group('sysadmin'), allow.groupDefinedIn('group')])
+      .secondaryIndexes((index) => [
+        index('projectId').queryField('herdLinkJobsByProjectId'),
+      ]),
+    HerdLinkLock: a
+      .model({
+        annotationSetId: a.id().required(),
+        categoryId: a.id().required(),
+        lockedBy: a.string(),
+        lockedAt: a.datetime(),
+        group: a.string(),
+      })
+      .identifier(['annotationSetId', 'categoryId'])
+      .authorization((allow) => [allow.group('sysadmin'), allow.groupDefinedIn('group')]),
+    HerdLinkCandidate: a
+      .model({
+        jobId: a.id().required(),
+        projectId: a.id().required(),
+        annotationSetId: a.id().required(),
+        categoryId: a.id().required(),
+        earlierTransectId: a.id().required(),
+        laterTransectId: a.id().required(),
+        earlierAnnotationIds: a.id().array().required(),
+        laterAnnotationIds: a.id().array().required(),
+        earlierImageId: a.id().required(),
+        laterImageId: a.id().required(),
+        earlierCount: a.integer(),
+        laterCount: a.integer(),
+        order: a.integer(),
+        // pending | linking | linked | rejected | superseded
+        status: a.string().default('pending'),
+        assignedUserId: a.string(),
+        assignedAt: a.datetime(),
+        decidedBy: a.string(),
+        decidedAt: a.datetime(),
+        herdId: a.id(),
+        absorbedHerdId: a.id(),
+        group: a.string(),
+      })
+      .authorization((allow) => [allow.group('sysadmin'), allow.groupDefinedIn('group')])
+      .secondaryIndexes((index) => [
+        index('jobId').queryField('herdLinkCandidatesByJobId'),
+        index('annotationSetId').queryField('herdLinkCandidatesByAnnotationSetId'),
       ]),
     JollyResult: a
       .model({

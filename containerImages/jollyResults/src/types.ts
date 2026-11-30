@@ -36,6 +36,7 @@ export interface AnnotationRecord {
   imageId: string;
   categoryId: string;
   outsideBoundary?: boolean | null;
+  crossTransect?: boolean | null;
   source?: string | null;
 }
 
@@ -71,6 +72,7 @@ export interface ValidationCounts {
   invalidCameraOptics: number;
   annotationsForExcludedImages: number;
   annotationsMarkedOutside: number;
+  crossTransectAnnotations: number;
   falseNegativeAnnotations: number;
 }
 

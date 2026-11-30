@@ -28,9 +28,11 @@ import {
   hasDistanceInputs,
   perpendicularDistance,
 } from '../shared/distanceSampling';
+import { chainsCrossTransect } from '../shared/herdLinking';
 import { outsideBoundaryFields } from './annotationBoundary';
 import { useUsers } from './apiInterface';
 import { GlobalContext } from './Context.tsx';
+import { crossTransectFields } from './crossTransect';
 import GenerateJollyResults from './GenerateJollyResults.tsx';
 import { fetchAllInfoTagsForSet, formatInfoTagsForCsv } from './infoTags';
 import { Body, Footer, Header, Modal, Title } from './Modal';
@@ -155,6 +157,7 @@ export default function AnnotationSetResults({
               'reviewedBy',
               'infoTaggedBy',
               ...outsideBoundaryFields<'outsideBoundary'>(),
+              ...crossTransectFields<'crossTransect'>(),
             ],
             {
               onProgress: (count) => {
@@ -247,6 +250,7 @@ export default function AnnotationSetResults({
     for (const rows of annotationSetsResult) {
       a += rows.length;
       const markedChains = chainsMarkedOutside(rows);
+      const crossTransectChains = chainsCrossTransect(rows);
       const annotations = rows.map((anno) => {
         const image = imageById.get(anno.imageId ?? '') ?? NO_IMAGE;
         const marked = markedChains.has(anno.objectId ?? anno.id);
@@ -285,6 +289,7 @@ export default function AnnotationSetResults({
               obscured: anno.obscured ?? false,
               annotator: userMap[anno.owner ?? ''] || 'Unknown',
               isPrimary: anno.objectId === anno.id,
+              crossTransect: crossTransectChains.has(anno.objectId ?? anno.id),
               x: anno.x,
               y: anno.y,
               ...(includeDistance

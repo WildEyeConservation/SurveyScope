@@ -22,6 +22,7 @@ import {
 } from './chain-viewer';
 import { GlobalContextProvider } from './Context';
 import ErrorPage from './error-page';
+import HerdLinkerTaskPage from './herd-linker/HerdLinkerTaskPage';
 import HomographyEditPage from './homography/HomographyEditPage';
 import HomographyTask from './homography/HomographyTask';
 import HomographyViewer from './homography/HomographyViewer';
@@ -169,6 +170,10 @@ const router = createBrowserRouter([
           {
             path: 'image/:imageId/:annotationSetId',
             element: <ImageLoader />,
+          },
+          {
+            path: 'herd-linker/:jobId',
+            element: <HerdLinkerTaskPage />,
           },
           {
             path: 'qc-review/:queueId',
