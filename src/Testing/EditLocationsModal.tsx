@@ -42,16 +42,20 @@ export default function EditLocationsModal({ show, preset, surveyId }: Props) {
   const [index, setIndex] = useState(0);
   const [loading, setLoading] = useState(false);
   const [loadedCount, setLoadedCount] = useState(0);
-  const [selectedCategoryId, setSelectedCategoryId] = useState<string>('');
+  const [selectedLabel, setSelectedLabel] = useState<string>('');
   const [maxAnnotations, setMaxAnnotations] = useState<number | ''>('');
-  const [pendingCategoryId, setPendingCategoryId] = useState<string>('');
+  const [pendingLabel, setPendingLabel] = useState<string>('');
   const [pendingMaxAnnotations, setPendingMaxAnnotations] = useState<
     number | ''
   >('');
   const [removing, setRemoving] = useState(false);
   // Remounts the buffer after a removal so it pages over the shortened list.
   const [bufferKey, setBufferKey] = useState(0);
-  const [poolSetIds, setPoolSetIds] = useState<string[]>([]);
+  const [poolCategories, setPoolCategories] = useState<
+    { id: string; name: string }[]
+  >([]);
+  const [labelsFailed, setLabelsFailed] = useState(false);
+  const refreshIdRef = useRef(0);
   const currentLocation = useRef<{
     locationId: string;
     annotationSetId: string;
@@ -72,14 +76,21 @@ export default function EditLocationsModal({ show, preset, surveyId }: Props) {
     };
   }, []);
 
+  // Sets in one pool each have their own categories, so a label matches by name.
+  const labelNames = [...new Set(poolCategories.map((c) => c.name))].sort(
+    (a, b) => a.localeCompare(b),
+  );
+
   const applyFilters = useCallback(() => {
-    setSelectedCategoryId(pendingCategoryId);
+    setSelectedLabel(pendingLabel);
     setMaxAnnotations(pendingMaxAnnotations || '');
-  }, [pendingCategoryId, pendingMaxAnnotations]);
+  }, [pendingLabel, pendingMaxAnnotations]);
 
   const refreshLocations = useCallback(async () => {
+    const refreshId = ++refreshIdRef.current;
     setLoading(true);
     setLoadedCount(0);
+    setLabelsFailed(false);
     // @ts-ignore: fetchAllPaginatedResults generic inference too complex here
     const baseLocs = (await (fetchAllPaginatedResults as any)(
       // @ts-ignore: complex union types from generated client
@@ -94,21 +105,57 @@ export default function EditLocationsModal({ show, preset, surveyId }: Props) {
         limit: 10000,
       } as any,
     )) as any[];
-    setPoolSetIds([
+    const setIds = [
       ...new Set(baseLocs.map((l) => l.annotationSetId as string)),
-    ]);
+    ];
+    const categoriesLoad = Promise.all(
+      setIds.map((annotationSetId) =>
+        fetchAllPaginatedResults(
+          // @ts-ignore: complex union types from generated client
+          (client as any).models.Category.categoriesByAnnotationSetId,
+          {
+            annotationSetId,
+            selectionSet: ['id', 'name'] as const,
+          },
+        ).then(
+          (cats) => cats as any[],
+          () => null,
+        ),
+      ),
+    ).then((perSet) => {
+      const categories = perSet
+        .flatMap((cats) => cats ?? [])
+        .map((c) => ({ id: c.id as string, name: c.name as string }));
+      const complete = perSet.every((cats) => cats !== null);
+      if (refreshId === refreshIdRef.current) {
+        setPoolCategories(categories);
+        setLabelsFailed(!complete);
+      }
+      return { categories, complete };
+    });
 
     // If no filters, keep as-is
-    if (
-      !selectedCategoryId &&
-      (maxAnnotations === '' || maxAnnotations == null)
-    ) {
+    if (!selectedLabel && (maxAnnotations === '' || maxAnnotations == null)) {
       locationsRef.current = baseLocs;
       setLocations(baseLocs);
       locationIndexRef.current = 0;
       setIndex(0);
       setLoading(false);
       return;
+    }
+
+    let selectedCategoryIds: string[] = [];
+    if (selectedLabel) {
+      const { categories, complete } = await categoriesLoad;
+      if (!complete) {
+        locationsRef.current = [];
+        setLocations([]);
+        setLoading(false);
+        return;
+      }
+      selectedCategoryIds = categories
+        .filter((c) => c.name === selectedLabel)
+        .map((c) => c.id);
     }
 
     // Apply filters similar to AddLocationsModal
@@ -145,8 +192,8 @@ export default function EditLocationsModal({ show, preset, surveyId }: Props) {
           (a: any) => a.x >= minX && a.y >= minY && a.x <= maxX && a.y <= maxY,
         );
         if (
-          selectedCategoryId &&
-          !inside.some((a: any) => a.categoryId === selectedCategoryId)
+          selectedLabel &&
+          !inside.some((a: any) => selectedCategoryIds.includes(a.categoryId))
         ) {
           setLoadedCount((c) => c + 1);
           continue;
@@ -171,7 +218,7 @@ export default function EditLocationsModal({ show, preset, surveyId }: Props) {
     locationIndexRef.current = 0;
     setIndex(0);
     setLoading(false);
-  }, [client, preset.id, selectedCategoryId, maxAnnotations]);
+  }, [client, preset.id, selectedLabel, maxAnnotations]);
 
   useEffect(() => {
     if (show) refreshLocations();
@@ -183,7 +230,7 @@ export default function EditLocationsModal({ show, preset, surveyId }: Props) {
 
   useEffect(() => {
     if (show) {
-      setPendingCategoryId(selectedCategoryId);
+      setPendingLabel(selectedLabel);
       setPendingMaxAnnotations(maxAnnotations);
     }
   }, [show]);
@@ -200,7 +247,7 @@ export default function EditLocationsModal({ show, preset, surveyId }: Props) {
     }
   }, [index, locations]);
 
-  const filtered = !!selectedCategoryId || maxAnnotations !== '';
+  const filtered = !!selectedLabel || maxAnnotations !== '';
 
   async function handleRemove() {
     const loc = locations[index];
@@ -319,14 +366,22 @@ export default function EditLocationsModal({ show, preset, surveyId }: Props) {
                   <div>
                     <Label className='mb-1'>Label</Label>
                     <NativeSelect
-                      value={pendingCategoryId}
-                      onChange={(e) => setPendingCategoryId(e.target.value)}
+                      value={pendingLabel}
+                      onChange={(e) => setPendingLabel(e.target.value)}
                     >
                       <option value=''>All labels</option>
-                      {poolSetIds.map((setId) => (
-                        <CategoryOptions key={setId} annotationSetId={setId} />
+                      {labelNames.map((name) => (
+                        <option key={name} value={name}>
+                          {name}
+                        </option>
                       ))}
                     </NativeSelect>
+                    {labelsFailed && (
+                      <span className='text-xs text-danger'>
+                        Some labels could not be loaded. Close and reopen to try
+                        again.
+                      </span>
+                    )}
                   </div>
                   <div>
                     <Label className='mb-1'>Max annotations</Label>
@@ -356,9 +411,9 @@ export default function EditLocationsModal({ show, preset, surveyId }: Props) {
                       variant='ghost'
                       disabled={loading}
                       onClick={() => {
-                        setPendingCategoryId('');
+                        setPendingLabel('');
                         setPendingMaxAnnotations('');
-                        setSelectedCategoryId('');
+                        setSelectedLabel('');
                         setMaxAnnotations('');
                       }}
                     >
@@ -377,9 +432,11 @@ export default function EditLocationsModal({ show, preset, surveyId }: Props) {
                   </p>
                 ) : locations.length === 0 ? (
                   <p className='mt-4 p-2 text-muted-foreground'>
-                    {filtered
-                      ? 'No locations match these filters.'
-                      : 'No locations in this preset.'}
+                    {labelsFailed && selectedLabel
+                      ? 'Labels could not be loaded. Close and reopen to try again.'
+                      : filtered
+                        ? 'No locations match these filters.'
+                        : 'No locations in this preset.'}
                   </p>
                 ) : (
                   <>
@@ -436,42 +493,5 @@ export default function EditLocationsModal({ show, preset, surveyId }: Props) {
         </Footer>
       </Modal>
     </ProjectContext>
-  );
-}
-
-function CategoryOptions({ annotationSetId }: { annotationSetId: string }) {
-  const { client } = useContext(GlobalContext)!;
-  const [cats, setCats] = useState<any[]>([]);
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      const categories = (await fetchAllPaginatedResults(
-        // @ts-ignore: complex union types from generated client
-        (client as any).models.Category.categoriesByAnnotationSetId,
-        {
-          annotationSetId,
-          selectionSet: ['id', 'name', 'annotationSetId'] as const,
-        },
-      )) as any[];
-      if (!cancelled) {
-        setCats(
-          categories
-            ?.filter((c: any) => c.annotationSetId === annotationSetId)
-            ?.sort((a: any, b: any) => a.name.localeCompare(b.name)) || [],
-        );
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [annotationSetId]);
-  return (
-    <>
-      {(Array.isArray(cats) ? (cats as any[]) : []).map((c: any) => (
-        <option key={c.id} value={c.id}>
-          {c.name}
-        </option>
-      ))}
-    </>
   );
 }
