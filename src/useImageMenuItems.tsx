@@ -64,6 +64,13 @@ export default function useImageMenuItems({
 
   return useMemo(() => {
     const items: ImageMenuItem[] = [];
+    const setId = location?.annotationSetId;
+    const surveyUrl = (path: string) =>
+      `${window.location.origin}/surveys/${project.id}/${path}`;
+    const copy = (text: string) =>
+      navigator.clipboard
+        .writeText(text)
+        .catch((err) => console.error('Failed to copy to clipboard:', err));
     const hasPrevNeighbour = Boolean(prevImages?.length);
     const hasNextNeighbour = Boolean(nextImages?.length);
 
@@ -118,11 +125,10 @@ export default function useImageMenuItems({
             disabled: !hasPrevNeighbour,
             callback: async () => {
               if (!hasPrevNeighbour) return;
-              const newUrl = window.location.href.replace(
-                /^(.*?\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}).*$/,
-                `$1/image/${prevImages?.[0]?.image?.id}/${location?.annotationSetId}`,
+              window.open(
+                surveyUrl(`image/${prevImages?.[0]?.image?.id}/${setId}`),
+                '_blank',
               );
-              window.open(newUrl, '_blank');
             },
           },
           {
@@ -130,11 +136,10 @@ export default function useImageMenuItems({
             disabled: !hasNextNeighbour,
             callback: async () => {
               if (!hasNextNeighbour) return;
-              const newUrl = window.location.href.replace(
-                /^(.*?\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}).*$/,
-                `$1/image/${nextImages?.[0]?.image?.id}/${location?.annotationSetId}`,
+              window.open(
+                surveyUrl(`image/${nextImages?.[0]?.image?.id}/${setId}`),
+                '_blank',
               );
-              window.open(newUrl, '_blank');
             },
           },
           {
@@ -145,36 +150,14 @@ export default function useImageMenuItems({
           },
           {
             text: 'Copy permalink to this location',
-            disabled: !location?.id,
-            callback: () => {
-              const url = window.location.href;
-              // now replace the last part of the url with the location id
-              const newUrl = url.replace(
-                /\/[^/]+\/?$/,
-                `/location/${location?.id}/${location?.annotationSetId}`,
-              );
-              navigator.clipboard
-                .writeText(newUrl)
-                .catch((err) =>
-                  console.error('Failed to copy to clipboard:', err),
-                );
-            },
+            disabled: !location?.id || !setId,
+            callback: () =>
+              copy(surveyUrl(`location/${location?.id}/${setId}`)),
           },
           {
             text: 'Copy permalink to this image',
-            callback: () => {
-              const url = window.location.href;
-              // now replace the last part of the url with the location id
-              const newUrl = url.replace(
-                /\/[^/]+\/?$/,
-                `/image/${image.id}/${location?.annotationSetId}`,
-              );
-              navigator.clipboard
-                .writeText(newUrl)
-                .catch((err) =>
-                  console.error('Failed to copy to clipboard:', err),
-                );
-            },
+            disabled: !setId,
+            callback: () => copy(surveyUrl(`image/${image.id}/${setId}`)),
           },
           {
             text: 'Copy GPS data',
@@ -206,11 +189,7 @@ export default function useImageMenuItems({
                   ? gpsData.join('\n')
                   : 'No GPS data available';
 
-              navigator.clipboard
-                .writeText(gpsText)
-                .catch((err) =>
-                  console.error('Failed to copy to clipboard:', err),
-                );
+              copy(gpsText);
             },
           },
         );
@@ -234,5 +213,6 @@ export default function useImageMenuItems({
     location?.annotationSetId,
     prevImages,
     nextImages,
+    project.id,
   ]);
 }

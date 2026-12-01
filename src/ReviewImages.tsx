@@ -39,6 +39,7 @@ import {
   setAnnotationsQuery,
   surveyGeoQuery,
 } from './sightingQueries';
+import { exploreUrl } from './species-notebook';
 import { useInfoTagData } from './useInfoTags';
 
 type SortMode = 'time' | 'count';
@@ -329,6 +330,11 @@ export default function ReviewImages({
     (id: string) => imagesById.get(id),
     [imagesById],
   );
+  const shareHref = useCallback(
+    (imageId: string, setId: string) =>
+      exploreUrl({ projectId: surveyId, imageId, annotationSetId: setId }),
+    [surveyId],
+  );
 
   const minimapModel = useMemo(
     () =>
@@ -536,6 +542,7 @@ export default function ReviewImages({
             neighbourOverlaps={imageInfo}
             focusFor={focusFor}
             rightInset={drawer && !narrow ? DRAWER_WIDTH : 0}
+            shareHref={shareHref}
           />
         ) : (
           <div className='flex h-full items-center justify-center gap-2 text-sm text-muted-foreground'>

@@ -1,6 +1,7 @@
 import type { LabelRef } from './types';
 
 export {
+  exploreUrl,
   openInExplore,
   openInNewTab,
   readExploreParams,

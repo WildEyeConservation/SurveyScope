@@ -46,6 +46,7 @@ export default function ReviewImageStage({
   focusFor,
   rightInset,
   wrapSlot,
+  shareHref,
 }: {
   ids: string[];
   currentId: string;
@@ -58,6 +59,7 @@ export default function ReviewImageStage({
   onBearingChange?: (id: string, bearing: number) => void;
   otherViews?: OtherViewsHandler;
   neighbourOverlaps?: NeighbourImageLookup;
+  shareHref?: (imageId: string, annotationSetId: string) => string;
   focusFor?: (id: string) => ViewerFocus | undefined;
   rightInset?: number;
   wrapSlot?: (id: string, viewer: ReactNode) => ReactNode;
@@ -122,6 +124,10 @@ export default function ReviewImageStage({
               <ReviewImageViewer
                 image={slot.image}
                 annotationSetId={slot.annotationSetId ?? annotationSetId}
+                shareHref={shareHref?.(
+                  id,
+                  slot.annotationSetId ?? annotationSetId,
+                )}
                 points={slot.points}
                 index={ids.indexOf(id)}
                 total={ids.length}
