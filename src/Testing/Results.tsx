@@ -108,6 +108,7 @@ export default function Results() {
   const [accuracy, setAccuracy] = useState(90);
   const [ignoreOvercounts, setIgnoreOvercounts] = useState(true);
   const [selectedUser, setSelectedUser] = useState<string | null>(null);
+  const [excludedLabels, setExcludedLabels] = useState<Option[]>([]);
   const [purging, setPurging] = useState(false);
 
   const userName = (id: string) =>
@@ -221,10 +222,49 @@ export default function Results() {
     return counted >= total * band && counted <= total * (2 - band);
   };
 
+  const labelOptions = useMemo(() => {
+    const names = new Map<string, string>();
+    for (const result of resultsQuery.data ?? [])
+      for (const c of result.categoryCounts) {
+        const key = c.categoryName.toLowerCase();
+        if (!names.has(key)) names.set(key, c.categoryName);
+      }
+    return [...names]
+      .map(([value, label]) => ({ label, value }))
+      .sort((a, b) => a.label.localeCompare(b.label));
+  }, [resultsQuery.data]);
+
+  const excluded = new Set(excludedLabels.map((o) => o.value));
+  const withoutExcluded = (result: TestResult): TestResult => {
+    if (!excluded.size) return result;
+    let test = 0;
+    let user = 0;
+    const kept = result.categoryCounts.filter((c) => {
+      if (!excluded.has(c.categoryName.toLowerCase())) return true;
+      test += c.testCount;
+      user += c.userCount;
+      return false;
+    });
+    if (kept.length === result.categoryCounts.length) return result;
+    return {
+      ...result,
+      testAnimals: result.testAnimals - test,
+      totalMissedAnimals: result.totalMissedAnimals - (test - user),
+      categoryCounts: kept,
+    };
+  };
+
   const inRange = (day: string) =>
     (!start || day >= start) && (!end || day <= end);
   const results = (resultsQuery.data ?? [])
     .filter((r) => inRange(dayString(new Date(r.createdAt))))
+    .map((r) => ({ original: r, adjusted: withoutExcluded(r) }))
+    // Tests whose animals were all excluded no longer test anything.
+    .filter(
+      ({ original, adjusted }) =>
+        original.testAnimals === 0 || adjusted.testAnimals > 0,
+    )
+    .map(({ adjusted }) => adjusted)
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   const locationsByUser = new Map<string, number>();
   for (const bucket of statsQuery.data?.buckets ?? []) {
@@ -514,6 +554,7 @@ export default function Results() {
             onChange={(option) => {
               setSurvey(option);
               setSelectedUser(null);
+              setExcludedLabels([]);
             }}
             placeholder='Select a survey'
             name='Survey'
@@ -541,6 +582,17 @@ export default function Results() {
               {option.label}
             </button>
           ))}
+        </div>
+        <div className='w-full sm:w-72'>
+          <Combobox
+            multiple
+            value={excludedLabels}
+            options={labelOptions}
+            onChange={setExcludedLabels}
+            placeholder='Exclude labels'
+            name='Exclude labels'
+            disabled={!survey || labelOptions.length === 0}
+          />
         </div>
         {range === 'custom' && (
           <div className='flex items-center gap-2'>
