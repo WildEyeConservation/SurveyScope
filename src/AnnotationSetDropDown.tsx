@@ -47,7 +47,6 @@ export function AnnotationSetDropdown({
 
   return (
     <Combobox
-      className='annotation-set-dropdown'
       value={options.find((o) => o.value == selectedSet) ?? null}
       onChange={onSelect}
       name='Select annotation set'
