@@ -1,5 +1,5 @@
-import { ChevronLeft, ChevronRight } from 'lucide-react';
-import { useMemo } from 'react';
+import { Check, ChevronLeft, ChevronRight, Share2 } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
 import type { BoundaryStatus } from '../shared/boundaryStatus';
 import type {
   NeighbourImageLookup,
@@ -32,6 +32,7 @@ export default function ReviewImageViewer({
   neighbourOverlaps,
   focus,
   rightInset = 0,
+  shareHref,
 }: {
   image: ViewerImage;
   annotationSetId: string;
@@ -47,7 +48,21 @@ export default function ReviewImageViewer({
   neighbourOverlaps?: NeighbourImageLookup;
   focus?: ViewerFocus;
   rightInset?: number;
+  shareHref?: string;
 }) {
+  const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    if (!copied) return;
+    const timer = window.setTimeout(() => setCopied(false), 1500);
+    return () => window.clearTimeout(timer);
+  }, [copied]);
+  const share = () => {
+    if (!shareHref) return;
+    navigator.clipboard
+      .writeText(new URL(shareHref, window.location.origin).toString())
+      .then(() => setCopied(true))
+      .catch((err) => console.error('Failed to copy share link', err));
+  };
   const { width, height } = image;
   const box = useMemo(() => {
     if (!width || !height) return null;
@@ -116,6 +131,21 @@ export default function ReviewImageViewer({
         >
           <ChevronRight className='size-4' />
         </button>
+        {shareHref && (
+          <button
+            type='button'
+            aria-label='Copy a link to this image'
+            title={copied ? 'Link copied' : 'Copy a link to this image'}
+            onClick={share}
+            className='flex size-6 flex-none items-center justify-center text-[#212529] hover:bg-black/10'
+          >
+            {copied ? (
+              <Check className='size-4' />
+            ) : (
+              <Share2 className='size-4' />
+            )}
+          </button>
+        )}
       </div>
 
       {counts.length > 0 && (
