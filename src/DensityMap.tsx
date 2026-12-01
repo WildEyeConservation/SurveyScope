@@ -34,6 +34,7 @@ import {
   names,
   uniqueNamesGenerator,
 } from 'unique-names-generator';
+import { isFalseNegative } from './annotator/annotationFeatures';
 import { GlobalContext, ProjectContext, UserContext } from './Context';
 import {
   DEFAULT_HEAT_RADIUS_KM,
@@ -92,6 +93,7 @@ interface DensityMapProps {
   /** Filter to annotations/images whose image belongs to these transects. */
   transectIds?: string[];
   primaryOnly?: boolean;
+  falseNegativesOnly?: boolean;
   editable?: boolean;
   onOpenImage?: (image: {
     imageId: string;
@@ -216,6 +218,7 @@ export default function DensityMap({
   selectedUserIds = [],
   transectIds = [],
   primaryOnly = false,
+  falseNegativesOnly = false,
   editable = false,
   onOpenImage,
   dropFalseNegatives = false,
@@ -453,6 +456,7 @@ export default function DensityMap({
         ) {
           continue;
         }
+        if (falseNegativesOnly && !isFalseNegative(a)) continue;
         if (userIdSet.size) {
           const uid = extractUserIdFromOwner(a.owner);
           if (!uid || !userIdSet.has(uid)) continue;
@@ -513,6 +517,7 @@ export default function DensityMap({
     imageById,
     adjustedPositions,
     primaryOnly,
+    falseNegativesOnly,
     dropFalseNegatives,
     selectedUserKey,
     categoryIdKey,
