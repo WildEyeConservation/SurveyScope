@@ -53,9 +53,11 @@ export function Review({ showAnnotationSetDropdown = true }) {
   } | null>(null);
   const [chosenAnnotationSet, setSelectedAnnotationSet] = useState<string>('');
   const [primaryOnly, setPrimaryOnly] = useState(false);
+  const [falseNegativesOnly, setFalseNegativesOnly] = useState(false);
   const [showFilters, setShowFilters] = useState(true);
   const [sidebarCollapsed, toggleSidebar] = useSidebarCollapsed();
   const primaryOnlyId = useId();
+  const falseNegativesOnlyId = useId();
   const [showAdvanced, setShowAdvanced] = useState(false);
   const { client } = useContext(GlobalContext)!;
   const {
@@ -183,6 +185,7 @@ export function Review({ showAnnotationSetDropdown = true }) {
       setSelectedUsers([]);
       setSelectedInfoTags([]);
       setSelectedTransectIds([]);
+      setFalseNegativesOnly(false);
       if (target.imageId) visitImage(target.imageId);
       return true;
     },
@@ -480,6 +483,17 @@ export function Review({ showAnnotationSetDropdown = true }) {
                   placeholder='All users'
                 />
 
+                <div className='flex items-center gap-2 py-1'>
+                  <Switch
+                    id={falseNegativesOnlyId}
+                    checked={falseNegativesOnly}
+                    onCheckedChange={(c) => setFalseNegativesOnly(c)}
+                  />
+                  <Label htmlFor={falseNegativesOnlyId} className='mb-0'>
+                    False negatives only
+                  </Label>
+                </div>
+
                 {tab === 'map' && (
                   <div className='flex items-center gap-2 py-1'>
                     <Switch
@@ -609,6 +623,7 @@ export function Review({ showAnnotationSetDropdown = true }) {
                     transectIds={selectedTransectIds}
                     onTransectsLoaded={handleTransectsLoaded}
                     primaryOnly={primaryOnly}
+                    falseNegativesOnly={falseNegativesOnly}
                     editable
                     onOpenImage={({ imageId, surveyId, annotationSetId }) => {
                       const target = {
@@ -634,6 +649,7 @@ export function Review({ showAnnotationSetDropdown = true }) {
                   userIds={selectedUsers.map((u) => u.value)}
                   infoTagNames={infoTagNames}
                   transectIds={selectedTransectIds}
+                  falseNegativesOnly={falseNegativesOnly}
                   selectedImageId={selectedImageId}
                   onSelectImage={setSelectedImageId}
                   visitRequest={visitRequest}

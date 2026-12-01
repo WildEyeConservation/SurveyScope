@@ -16,6 +16,7 @@ import type {
   OtherViewsTarget,
   ViewerFocus,
 } from './annotationTypes';
+import { isFalseNegative } from './annotator/annotationFeatures';
 import { GlobalContext, ProjectContext } from './Context';
 import { buildMinimapModel } from './exploreViews/minimapModel';
 import { chainOtherCount, nearbyViews } from './exploreViews/otherViews';
@@ -59,6 +60,7 @@ export default function ReviewImages({
   userIds,
   infoTagNames,
   transectIds,
+  falseNegativesOnly,
   selectedImageId,
   onSelectImage,
   visitRequest,
@@ -70,6 +72,7 @@ export default function ReviewImages({
   userIds: string[];
   infoTagNames: string[];
   transectIds: string[];
+  falseNegativesOnly: boolean;
   selectedImageId: string | null;
   onSelectImage: (imageId: string) => void;
   visitRequest?: { imageId: string; seq: number } | null;
@@ -99,9 +102,12 @@ export default function ReviewImages({
     [categories],
   );
 
-  const filterKey = [categoryIds, userIds, infoTagNames, transectIds]
-    .map((list) => list.join(','))
-    .join('|');
+  const filterKey = [
+    ...[categoryIds, userIds, infoTagNames, transectIds].map((list) =>
+      list.join(','),
+    ),
+    falseNegativesOnly,
+  ].join('|');
   const rows = useMemo<ImageRow[]>(() => {
     const categorySet = new Set(categoryIds);
     const userSet = new Set(userIds);
@@ -111,6 +117,7 @@ export default function ReviewImages({
     for (const a of annotationsQuery.data?.annotations ?? []) {
       if (!a.imageId || !a.categoryId) continue;
       if (categorySet.size && !categorySet.has(a.categoryId)) continue;
+      if (falseNegativesOnly && !isFalseNegative(a)) continue;
       if (userSet.size && !userSet.has(extractUserIdFromOwner(a.owner) ?? ''))
         continue;
       if (
