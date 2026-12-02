@@ -2,7 +2,7 @@ import { Button } from '@/components/ui/button';
 import { Spinner } from '@/components/ui/spinner';
 import { useContext, useState } from 'react';
 import { Schema } from '../amplify/client-schema';
-import { GlobalContext } from '../Context';
+import { GlobalContext, UserContext } from '../Context';
 import { Body, Footer, Header, Modal, Title } from '../Modal';
 import { Tab, Tabs } from '../Tabs';
 import type { WorkflowType } from '../workflowRegistry';
@@ -60,6 +60,9 @@ export default function LaunchAnnotationSetModal({
     useState<LaunchHandlerType>(null);
 
   const { showModal } = useContext(GlobalContext)! as any;
+  // Herd Linker is limited to sysadmins while it is being tested.
+  const { cognitoGroups } = useContext(UserContext)!;
+  const canLinkHerds = cognitoGroups.includes('sysadmin');
 
   // Task type for each tab, in render order.
   const tabTaskTypes: LaunchTaskType[] = [
@@ -231,15 +234,17 @@ export default function LaunchAnnotationSetModal({
                   }
                 />
               </Tab>
-              <Tab label='Herd Linker'>
-                <HerdLinker
-                  project={project}
-                  annotationSet={annotationSet}
-                  launching={launching}
-                  setLaunchDisabled={setLaunchDisabled}
-                  setHerdLinkerLaunchHandler={setHerdLinkerLaunchHandler}
-                />
-              </Tab>
+              {canLinkHerds && (
+                <Tab label='Herd Linker'>
+                  <HerdLinker
+                    project={project}
+                    annotationSet={annotationSet}
+                    launching={launching}
+                    setLaunchDisabled={setLaunchDisabled}
+                    setHerdLinkerLaunchHandler={setHerdLinkerLaunchHandler}
+                  />
+                </Tab>
+              )}
             </Tabs>
           </LaunchLabelContext.Provider>
         </form>
