@@ -16,6 +16,7 @@ import { TILE_VIEW_BOUNDS_SCALE } from './annotator/viewTiles';
 import { subscribeToSharedDefaultZoom } from './defaultZoomEvents';
 import { firstViewCheck } from './firstViewCheck';
 import { createLocationLeases } from './locationLeases';
+import { awaitLatest, dataOrThrow, retryUntilDone } from './retryUntilDone';
 import { tileLoadStats } from './storage/tileLoadStats';
 import { decideTestCadence } from './testCadence';
 import {
@@ -94,14 +95,16 @@ and SQS acknowledgement.
 */
 export default function useAnnotationTaskQueue() {
   const { currentPM } = useContext(ProjectContext)!;
-  const { getSqsClient, myOrganizationHook } = useContext(UserContext)!;
+  const { getSqsClient } = useContext(UserContext)!;
   const { client } = useContext(GlobalContext)!;
   const [url, setUrl] = useState<string | undefined>(undefined);
-  const [backupUrl, setBackupUrl] = useState<string | undefined>(undefined);
   const [zoom, setZoom] = useState<number | undefined>(undefined);
-  const [backupZoom, setBackupZoom] = useState<number | undefined>(undefined);
   const [isFnQueue, setIsFnQueue] = useState(false);
-  const [backupIsFnQueue, setBackupIsFnQueue] = useState(false);
+  // A ref, so a poll already running sees the backup once it loads.
+  const backupRef = useRef<
+    | { url: string; zoom: number | undefined; isFalseNegatives: boolean }
+    | undefined
+  >(undefined);
   // Use ref instead of state to prevent fetcher reference churn on every new location
   const processedLocationsRef = useRef<Set<string>>(new Set());
   // Tasks this session finished, so paging back to one is not a redelivery.
@@ -116,7 +119,8 @@ export default function useAnnotationTaskQueue() {
   // Set in False Negatives jobs, whose tests are grown to the tile size.
   const fnTileRef = useRef<TileSample | undefined>(undefined);
   const testFilterRef = useRef<CandidateFilter | undefined>(undefined);
-  const { fetcher: testFetcher } = useTesting(testFilterRef);
+  const { fetcher: testFetcher, ready: testingReady } =
+    useTesting(testFilterRef);
   const {
     jobsCompleted,
     currentAnnoCount,
@@ -138,100 +142,142 @@ export default function useAnnotationTaskQueue() {
   );
 
   useEffect(() => {
+    let active = true;
+    const cancelled = () => !active;
+    const load = <T,>(label: string, run: () => Promise<T>) =>
+      retryUntilDone(run, cancelled, label);
+    const loadQueue = (id: string) =>
+      load('Loading the queue', async () =>
+        dataOrThrow(await client.models.Queue.get({ id })),
+      );
+
+    backupRef.current = undefined;
     if (currentPM.queueId) {
       touchQueue(client, currentPM.queueId);
-      client.models.Queue.get({ id: currentPM.queueId }).then(({ data }) => {
-        if (!data) return;
+      loadQueue(currentPM.queueId).then((data) => {
+        if (!data || cancelled()) return;
         setIsFnQueue(data.name === FALSE_NEGATIVES_QUEUE);
         setUrl(data.url ?? undefined);
         setZoom(data.zoom ?? undefined);
       });
       if (currentPM.backupQueueId) {
-        client.models.Queue.get({ id: currentPM.backupQueueId }).then(
-          ({ data }) => {
-            if (!data) return;
-            setBackupIsFnQueue(data.name === FALSE_NEGATIVES_QUEUE);
-            setBackupUrl(data.url ?? undefined);
-            setBackupZoom(data.zoom ?? undefined);
-          },
-        );
+        loadQueue(currentPM.backupQueueId).then((data) => {
+          if (!data?.url || cancelled()) return;
+          backupRef.current = {
+            url: data.url,
+            zoom: data.zoom ?? undefined,
+            isFalseNegatives: data.name === FALSE_NEGATIVES_QUEUE,
+          };
+        });
       }
     }
 
+    // A dropped request must not disable testing.
     async function setupTesting() {
       configRef.current = undefined;
       testUserRef.current = false;
       testViewBoundsScaleRef.current = undefined;
       fnTileRef.current = undefined;
       testFilterRef.current = undefined;
-      const { data: config } = await client.models.ProjectTestConfig.get(
-        {
-          projectId: currentPM.projectId,
-        },
-        {
-          selectionSet: [
-            'projectId',
-            'project.organizationId',
-            'postTestConfirmation',
-            'testType',
-            'random',
-            'deadzone',
-            'interval',
-            'accuracy',
-          ],
-        },
+      const config = await load('Loading the test config', async () =>
+        dataOrThrow(
+          await client.models.ProjectTestConfig.get(
+            { projectId: currentPM.projectId },
+            {
+              selectionSet: [
+                'projectId',
+                'project.organizationId',
+                'postTestConfirmation',
+                'testType',
+                'random',
+                'deadzone',
+                'interval',
+                'accuracy',
+              ],
+            },
+          ),
+        ),
       );
+      if (cancelled() || !config?.projectId) return;
 
-      if (config?.projectId) {
-        configRef.current = config;
+      // The shared membership list may still be loading.
+      const membership = await load(
+        'Loading the organization membership',
+        async () =>
+          dataOrThrow(
+            await client.models.OrganizationMembership.get(
+              {
+                organizationId: config.project.organizationId,
+                userId: currentPM.userId,
+              },
+              { selectionSet: ['isTested'] },
+            ),
+          ),
+      );
+      const queue = currentPM.queueId
+        ? await load('Loading the queue', async () =>
+            dataOrThrow(
+              await client.models.Queue.get(
+                { id: currentPM.queueId! },
+                { selectionSet: ['name', 'locationSetId'] },
+              ),
+            ),
+          )
+        : null;
+      if (cancelled()) return;
+      const shouldTest = membership?.isTested ?? false;
 
-        const { data: queue } = currentPM.queueId
-          ? await client.models.Queue.get(
-              { id: currentPM.queueId },
-              { selectionSet: ['name', 'locationSetId'] },
-            )
-          : { data: null };
-        const shouldTest =
-          myOrganizationHook.data?.find(
-            (membership) =>
-              membership.organizationId === config.project.organizationId,
-          )?.isTested ?? false;
-        testUserRef.current = shouldTest;
-
-        // Tests in a tiled job must open like its tiles, or they stand out.
-        if (shouldTest && queue?.locationSetId) {
-          const { data: sample } =
+      // Tests in a tiled job must open like its tiles, or they stand out.
+      let viewBoundsScale: number | undefined;
+      const locationSetId = queue?.locationSetId;
+      if (shouldTest && locationSetId) {
+        const sample = await load('Loading a job location', async () =>
+          dataOrThrow(
             await client.models.Location.locationsBySetIdAndConfidence(
-              { setId: queue.locationSetId },
+              { setId: locationSetId },
               { limit: 1, selectionSet: ['source'] as const },
-            );
-          if (sample?.[0]?.source === 'manual') {
-            testViewBoundsScaleRef.current = TILE_VIEW_BOUNDS_SCALE;
-          }
+            ),
+          ),
+        );
+        if (cancelled()) return;
+        if (sample?.[0]?.source === 'manual') {
+          viewBoundsScale = TILE_VIEW_BOUNDS_SCALE;
         }
+      }
 
-        // False-negative jobs show large tiles, so a small test box stands out.
-        if (shouldTest && queue?.name === FALSE_NEGATIVES_QUEUE) {
-          await setupFnTests(queue.locationSetId);
-        }
+      if (shouldTest) await testingReady();
+      if (cancelled()) return;
+
+      configRef.current = config;
+      testViewBoundsScaleRef.current = viewBoundsScale;
+      testUserRef.current = shouldTest;
+
+      // False-negative jobs show large tiles, so a small test box stands out.
+      if (shouldTest && queue?.name === FALSE_NEGATIVES_QUEUE) {
+        await setupFnTests(queue.locationSetId);
       }
     }
 
     async function setupFnTests(locationSetId: string | null | undefined) {
-      const { data: tiles } = locationSetId
-        ? await client.models.Location.locationsBySetIdAndConfidence(
-            { setId: locationSetId },
-            {
-              limit: 1,
-              selectionSet: [
-                'width',
-                'height',
-                'image.width',
-                'image.height',
-              ] as const,
-            },
+      const tiles = locationSetId
+        ? await load('Loading a job tile', async () =>
+            dataOrThrow(
+              await client.models.Location.locationsBySetIdAndConfidence(
+                { setId: locationSetId },
+                {
+                  limit: 1,
+                  selectionSet: [
+                    'width',
+                    'height',
+                    'image.width',
+                    'image.height',
+                  ] as const,
+                },
+              ),
+            ),
           )
-        : { data: null };
+        : null;
+      if (cancelled()) return;
       const tile = tiles?.[0];
       if (!tile?.width || !tile.height || !tile.image) {
         testUserRef.current = false;
@@ -259,8 +305,9 @@ export default function useAnnotationTaskQueue() {
                 'image.height',
               ] as const,
             },
-          ).then(({ data }) =>
-            Boolean(
+          ).then((result) => {
+            const data = dataOrThrow(result);
+            return Boolean(
               data?.image &&
               data.width != null &&
               data.height != null &&
@@ -269,8 +316,8 @@ export default function useAnnotationTaskQueue() {
                 { ...data, width: data.width, height: data.height },
                 data.image,
               ),
-            ),
-          );
+            );
+          });
           // A failed lookup is retried on the next test.
           fit.catch(() => fits.delete(entry.locationId));
           fits.set(entry.locationId, fit);
@@ -280,9 +327,17 @@ export default function useAnnotationTaskQueue() {
     }
 
     testingSetupPromiseRef.current = setupTesting();
-    // Queue/test configuration is refreshed when the active membership changes.
+    return () => {
+      active = false;
+    };
+    // Membership refetches change object identity.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentPM]);
+  }, [
+    currentPM.projectId,
+    currentPM.userId,
+    currentPM.queueId,
+    currentPM.backupQueueId,
+  ]);
 
   const prepareTask = useCallback(
     async (
@@ -335,6 +390,9 @@ export default function useAnnotationTaskQueue() {
         observationId: message.observationId,
         taskTag: message.taskTag,
         isFalseNegatives: message.isFalseNegatives,
+        testCounter: {
+          preview: () => previewCounterRef.current(Boolean(message.isTest)),
+        },
       };
 
       if (!message.skipLocationWithAnnotations) {
@@ -471,13 +529,10 @@ export default function useAnnotationTaskQueue() {
 
     let source = { url: url!, zoom, isFalseNegatives: isFnQueue };
     let received = await receive(url!);
-    if (received.messages.length === 0 && backupUrl) {
-      source = {
-        url: backupUrl,
-        zoom: backupZoom,
-        isFalseNegatives: backupIsFnQueue,
-      };
-      received = await receive(backupUrl);
+    const backup = backupRef.current;
+    if (received.messages.length === 0 && backup) {
+      source = backup;
+      received = await receive(backup.url);
       if (received.messages.length > 0 && currentPM.backupQueueId) {
         touchQueue(client, currentPM.backupQueueId);
       }
@@ -503,11 +558,8 @@ export default function useAnnotationTaskQueue() {
     return received.messages.length;
   }, [
     url,
-    backupUrl,
     zoom,
-    backupZoom,
     isFnQueue,
-    backupIsFnQueue,
     getSqsClient,
     prepareMessage,
     client,
@@ -522,6 +574,7 @@ export default function useAnnotationTaskQueue() {
   }, [receiveBatch]);
 
   const fetcher = useCallback(async (): Promise<AnnotationTaskPayload> => {
+    await awaitLatest(testingSetupPromiseRef);
     for (;;) {
       const ready = readyRef.current.shift();
       if (ready) {
@@ -543,10 +596,39 @@ export default function useAnnotationTaskQueue() {
     }
   }, [url, receive]);
 
+  const testingOn = useCallback(
+    () =>
+      testUserRef.current &&
+      !!configRef.current &&
+      configRef.current.testType !== 'none',
+    [],
+  );
+  const cadence = useCallback(
+    (isTestTask: boolean) =>
+      decideTestCadence({
+        unannotatedJobs,
+        userAnnotated: Object.values(currentAnnoCount).some(
+          (annotations) => annotations.length > 0,
+        ),
+        isTestTask,
+        testingEnabled: testUserRef.current,
+        config: configRef.current,
+        jobsCompleted,
+      }),
+    [unannotatedJobs, currentAnnoCount, jobsCompleted],
+  );
+  const previewCounterRef = useRef<
+    (isTestTask: boolean) => { value?: number; testingOn?: boolean }
+  >(() => ({}));
+  previewCounterRef.current = (isTestTask) => ({
+    value: cadence(isTestTask).nextUnannotatedJobs,
+    testingOn: testingOn(),
+  });
+
   const standbyTestFetcher =
     useCallback(async (): Promise<AnnotationTaskPayload | null> => {
       try {
-        await testingSetupPromiseRef.current;
+        await awaitLatest(testingSetupPromiseRef);
       } catch (error) {
         console.error('Failed to load test configuration', error);
         return null;
@@ -565,7 +647,8 @@ export default function useAnnotationTaskQueue() {
       const task = await prepareTask(
         testLocation as unknown as AnnotationTaskMessage,
       );
-      if (!task) return null;
+      // Thrown so the standby slot retries rather than staying empty.
+      if (!task) throw new Error('Test location could not be loaded');
       const sample = fnTileRef.current;
       if (!sample) {
         return { ...task, viewBoundsScale: testViewBoundsScaleRef.current };
@@ -573,7 +656,7 @@ export default function useAnnotationTaskQueue() {
 
       const { location } = task;
       const grown = growToTile(sample, location, location.image);
-      if (!grown) return null;
+      if (!grown) throw new Error('Test location does not fit a tile');
       const testBoxGrown =
         grown.x !== location.x ||
         grown.y !== location.y ||
@@ -593,10 +676,10 @@ export default function useAnnotationTaskQueue() {
     async (
       completedTask: AnnotationTaskPayload & { id: string },
       completedIndex: number,
-      { standbyReady }: { standbyReady: boolean },
+      { standbyReady, skipped }: { standbyReady: boolean; skipped: boolean },
     ): Promise<BeforeNextDecision<AnnotationTaskPayload>> => {
       try {
-        await testingSetupPromiseRef.current;
+        await awaitLatest(testingSetupPromiseRef);
       } catch (error) {
         // Testing setup must never prevent ordinary queue navigation.
         console.error('Failed to load test configuration', error);
@@ -604,22 +687,21 @@ export default function useAnnotationTaskQueue() {
 
       // Going back and forward through retained buffer entries must not count
       // the same visible task more than once.
-      if (completedIndex <= maxCadenceIndexRef.current) {
+      // Auto-skipped locations were never searched, so they don't count.
+      if (completedIndex <= maxCadenceIndexRef.current || skipped) {
+        maxCadenceIndexRef.current = Math.max(
+          maxCadenceIndexRef.current,
+          completedIndex,
+        );
         setCurrentAnnoCount({});
         return null;
       }
 
-      const userAnnotated = Object.values(currentAnnoCount).some(
-        (annotations) => annotations.length > 0,
-      );
-      const decision = decideTestCadence({
-        unannotatedJobs,
-        userAnnotated,
-        isTestTask: Boolean(completedTask.isTest),
-        testingEnabled: testUserRef.current,
-        config: configRef.current,
-        jobsCompleted,
-      });
+      const decision = cadence(Boolean(completedTask.isTest));
+      if (completedTask.testCounter) {
+        completedTask.testCounter.value = decision.nextUnannotatedJobs;
+        completedTask.testCounter.testingOn = testingOn();
+      }
 
       // The acknowledgement callback captures this task's annotation state
       // before navigation. Clear the shared working set for the next task.
@@ -649,12 +731,11 @@ export default function useAnnotationTaskQueue() {
       return null;
     },
     [
-      currentAnnoCount,
+      cadence,
       currentTaskTag,
-      jobsCompleted,
       setCurrentAnnoCount,
       setUnannotatedJobs,
-      unannotatedJobs,
+      testingOn,
     ],
   );
 

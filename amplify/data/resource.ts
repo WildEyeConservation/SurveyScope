@@ -407,6 +407,9 @@ const schema = a
         source: a.string(),
         createdAt: a.string().required(),
         queueId: a.id(),
+        // Counter after this location, before a test resets it (src/testCadence.ts).
+        testCounter: a.integer(),
+        testingOn: a.boolean(),
         group: a.string(),
       })
       .authorization((allow) => [allow.group('sysadmin'), allow.owner(), allow.groupDefinedIn('group')])

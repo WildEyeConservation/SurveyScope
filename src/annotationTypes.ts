@@ -33,10 +33,21 @@ export interface AnnotationLocation {
   testBoxGrown?: boolean;
 }
 
+export type NextOptions = { skipped?: boolean };
+
+type TestCounterValues = { value?: number; testingOn?: boolean };
+/** Filled in when the task is completed, for its Observation. */
+export type TestCounterSlot = TestCounterValues & {
+  // Fallback for submissions without a buffered successor.
+  preview?: () => TestCounterValues;
+  snapshot?: TestCounterValues;
+};
+
 export interface AnnotationWorkspaceProps {
   location: AnnotationLocation;
   visible: boolean;
-  next?: () => void;
+  next?: (options?: NextOptions) => void;
+  testCounter?: TestCounterSlot;
   prev?: () => void;
   ack?: TaskAcknowledgement;
   revalidate?: () => Promise<boolean>;

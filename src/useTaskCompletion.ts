@@ -1,6 +1,8 @@
+import { useCallback } from 'react';
 import type {
   AnnotationLocation,
   TaskAcknowledgement,
+  TestCounterSlot,
 } from './annotationTypes';
 import useAckOnTimeout from './useAckOnTimeout';
 import useCreateObservation from './useCreateObservation';
@@ -18,6 +20,9 @@ interface UseTaskCompletionProps {
   queueId?: string;
   observationId?: string;
   observationSource?: string;
+  testCounter?: TestCounterSlot;
+  /** True once the caller has acknowledged an automatic skip. */
+  isSkipped?: () => boolean;
 }
 
 /*
@@ -37,6 +42,8 @@ export default function useTaskCompletion({
   queueId,
   observationId,
   observationSource,
+  testCounter,
+  isSkipped,
 }: UseTaskCompletionProps) {
   const observationAck = useCreateObservation({
     location,
@@ -48,13 +55,26 @@ export default function useTaskCompletion({
     queueId,
     observationId,
     observationSource,
+    testCounter,
   });
 
-  return useAckOnTimeout({
+  const ackUnlessSkipped = useCallback(
+    (submittedAt?: number) =>
+      isSkipped?.() ? undefined : observationAck(submittedAt),
+    [isSkipped, observationAck],
+  );
+  const completion = useAckOnTimeout({
     next,
     visible,
-    ack: observationAck,
+    ack: ackUnlessSkipped,
   });
+  const { onNext } = completion;
+  // Edits can continue before the delayed acknowledgement.
+  const submit = useCallback(() => {
+    if (testCounter) testCounter.snapshot = testCounter.preview?.();
+    onNext?.();
+  }, [onNext, testCounter]);
+  return { ...completion, onNext: onNext && submit };
 }
 
 export { WaitingOverlay } from './useAckOnTimeout';
