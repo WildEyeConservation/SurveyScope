@@ -187,6 +187,18 @@ export function createBoundaryClassifier(
   };
 }
 
+export function flatToRing(
+  coordinates: (number | null)[] | null | undefined
+): LatLngRing | null {
+  const flat = (coordinates ?? []).filter(
+    (n): n is number => typeof n === 'number' && Number.isFinite(n)
+  );
+  const ring: LatLngRing = [];
+  for (let i = 0; i + 1 < flat.length; i += 2)
+    ring.push([flat[i], flat[i + 1]]);
+  return ring.length >= 3 ? ring : null;
+}
+
 // Points outside all polygons use the nearest stratum.
 export function createStratumAssigner(
   strata: (LatLngRing | null)[]

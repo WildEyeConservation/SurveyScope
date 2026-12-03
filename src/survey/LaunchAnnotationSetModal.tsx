@@ -2,11 +2,12 @@ import { Button } from '@/components/ui/button';
 import { Spinner } from '@/components/ui/spinner';
 import { useContext, useState } from 'react';
 import { Schema } from '../amplify/client-schema';
-import { GlobalContext } from '../Context';
+import { GlobalContext, UserContext } from '../Context';
 import { Body, Footer, Header, Modal, Title } from '../Modal';
 import { Tab, Tabs } from '../Tabs';
 import type { WorkflowType } from '../workflowRegistry';
 import FalseNegatives from './FalseNegatives';
+import HerdLinker from './HerdLinker';
 import HomographyLaunch from './HomographyLaunch';
 import IndividualId from './IndividualId';
 import InfoTagsLaunch from './InfoTagsLaunch';
@@ -20,6 +21,8 @@ type LaunchHandlerType = {
     onLaunchConfirmed: () => void,
   ) => Promise<void>;
 } | null;
+
+type LaunchTaskType = WorkflowType | 'herd-linker';
 
 export default function LaunchAnnotationSetModal({
   show,
@@ -35,7 +38,7 @@ export default function LaunchAnnotationSetModal({
     status: Schema['Project']['type']['status'],
   ) => void;
 }) {
-  const [taskType, setTaskType] = useState<WorkflowType>('species-labelling');
+  const [taskType, setTaskType] = useState<LaunchTaskType>('species-labelling');
   const [launching, setLaunching] = useState(false);
   const [progressMessage, setProgressMessage] = useState<string>('');
   const [launchError, setLaunchError] = useState<string>('');
@@ -53,17 +56,23 @@ export default function LaunchAnnotationSetModal({
     useState<LaunchHandlerType>(null);
   const [individualIdLaunchHandler, setIndividualIdLaunchHandler] =
     useState<LaunchHandlerType>(null);
+  const [herdLinkerLaunchHandler, setHerdLinkerLaunchHandler] =
+    useState<LaunchHandlerType>(null);
 
   const { showModal } = useContext(GlobalContext)! as any;
+  // Herd Linker is limited to sysadmins while it is being tested.
+  const { cognitoGroups } = useContext(UserContext)!;
+  const canLinkHerds = cognitoGroups.includes('sysadmin');
 
   // Task type for each tab, in render order.
-  const tabTaskTypes: WorkflowType[] = [
+  const tabTaskTypes: LaunchTaskType[] = [
     'species-labelling',
     'false-negatives',
     'qc-review',
     'info-tags',
     'homographies',
     'individual-id',
+    'herd-linker',
   ];
 
   function onClose() {
@@ -125,6 +134,14 @@ export default function LaunchAnnotationSetModal({
               () => {},
             );
           }
+          break;
+        case 'herd-linker':
+          if (herdLinkerLaunchHandler) {
+            setProgressMessage('Initializing launch...');
+            await herdLinkerLaunchHandler.execute(setProgressMessage, () => {});
+          }
+          // Launched from the browser, so no backend resets the project status.
+          onOptimisticStatus?.(project.id, originalStatus);
           break;
       }
     } catch (error) {
@@ -217,6 +234,17 @@ export default function LaunchAnnotationSetModal({
                   }
                 />
               </Tab>
+              {canLinkHerds && (
+                <Tab label='Herd Linker'>
+                  <HerdLinker
+                    project={project}
+                    annotationSet={annotationSet}
+                    launching={launching}
+                    setLaunchDisabled={setLaunchDisabled}
+                    setHerdLinkerLaunchHandler={setHerdLinkerLaunchHandler}
+                  />
+                </Tab>
+              )}
             </Tabs>
           </LaunchLabelContext.Provider>
         </form>
@@ -256,7 +284,8 @@ export default function LaunchAnnotationSetModal({
               (taskType === 'qc-review' && !qcLaunchHandler) ||
               (taskType === 'info-tags' && !infoTagsLaunchHandler) ||
               (taskType === 'homographies' && !homographyLaunchHandler) ||
-              (taskType === 'individual-id' && !individualIdLaunchHandler)
+              (taskType === 'individual-id' && !individualIdLaunchHandler) ||
+              (taskType === 'herd-linker' && !herdLinkerLaunchHandler)
             }
             onClick={handleSubmit}
           >

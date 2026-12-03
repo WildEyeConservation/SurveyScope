@@ -58,6 +58,7 @@ export const ROW_SOURCES = {
       oov: 'bool',
       obscured: 'bool',
       outsideBoundary: 'bool',
+      crossTransect: 'bool',
       owner: 'dict',
       reviewedBy: 'dict',
       reviewCatId: 'dict',

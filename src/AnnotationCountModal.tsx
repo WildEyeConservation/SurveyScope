@@ -10,8 +10,10 @@ import {
   isOnEffort,
   type BoundaryStatus,
 } from '../shared/boundaryStatus';
+import { chainsCrossTransect } from '../shared/herdLinking';
 import { outsideBoundaryFields } from './annotationBoundary';
 import { GlobalContext } from './Context';
+import { crossTransectFields } from './crossTransect';
 import { loadProjectImages } from './projectImages';
 import { loadRows } from './rowChunks';
 import { fetchAllPaginatedResults } from './utils';
@@ -21,6 +23,7 @@ interface AnnotationRow {
   objectId: string | null;
   source: string | null;
   categoryId: string | null;
+  crossTransect: boolean;
 }
 
 interface CountRow {
@@ -70,6 +73,7 @@ const AnnotationCountModal: React.FC<Props> = ({
           'source',
           'imageId',
           ...outsideBoundaryFields<'outsideBoundary'>(),
+          ...crossTransectFields<'crossTransect'>(),
         ],
         { signal, onProgress: setLoaded },
       ),
@@ -106,6 +110,7 @@ const AnnotationCountModal: React.FC<Props> = ({
           ),
         );
         const markedChains = chainsMarkedOutside(rows);
+        const crossTransectChains = chainsCrossTransect(rows);
         setAnnotations(
           rows
             .filter(
@@ -118,6 +123,7 @@ const AnnotationCountModal: React.FC<Props> = ({
               objectId: a.objectId,
               source: a.source,
               categoryId: a.categoryId,
+              crossTransect: crossTransectChains.has(a.objectId ?? a.id),
             })),
         );
       })
@@ -133,7 +139,7 @@ const AnnotationCountModal: React.FC<Props> = ({
   const rows = useMemo(() => {
     const byLabel = new Map<string, CountRow>();
     for (const a of annotations) {
-      if (primaryOnly && a.objectId !== a.id) continue;
+      if (primaryOnly && (a.objectId !== a.id || a.crossTransect)) continue;
       const category = categories.get(a.categoryId ?? '');
       const key = category?.name ?? 'Unknown';
       const row = byLabel.get(key) ?? {

@@ -1,6 +1,8 @@
 import { useQueryClient } from '@tanstack/react-query';
 import { useEffect, useRef } from 'react';
 import type { DataClient } from '../amplify/shared/data-schema.generated';
+import { chainsCrossTransect } from '../shared/herdLinking';
+import { crossTransectFields } from './crossTransect';
 import { loadProjectImages } from './projectImages';
 import { loadRows } from './rowChunks';
 import { fetchAllPaginatedResults } from './utils';
@@ -69,14 +71,17 @@ export function setAnnotationsQuery(
           'owner',
           'x',
           'y',
+          ...crossTransectFields<'crossTransect'>(),
         ]),
         loadRows(client, 'categoriesByProjectId', surveyId, ['name']),
       ]);
       const categories = new Map(
         surveyCategories.map((c) => [c.id, { id: c.id, name: c.name ?? '' }]),
       );
+      const crossTransectChains = chainsCrossTransect(rows);
       const annotations = rows.map((a) => ({
         ...a,
+        crossTransect: crossTransectChains.has(a.objectId ?? a.id),
         setId: annotationSetId,
         category: (a.categoryId && categories.get(a.categoryId)) || null,
       }));
@@ -138,6 +143,7 @@ export function useSyncViewerEdits(categoryNames: Map<string, string>): void {
           ['densitymap', 'annotations', scope.setId],
           (old) => {
             if (!old) return old;
+            const previous = new Map(old.annotations.map((a) => [a.id, a]));
             const fresh = viewerRows
               .filter((a) => !a.setId || a.setId === scope.setId)
               .map((a) => ({
@@ -149,6 +155,7 @@ export function useSyncViewerEdits(categoryNames: Map<string, string>): void {
                 owner: a.owner ?? null,
                 x: a.x ?? null,
                 y: a.y ?? null,
+                crossTransect: previous.get(a.id)?.crossTransect ?? false,
                 setId: scope.setId,
                 category: a.categoryId
                   ? {

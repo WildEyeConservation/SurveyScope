@@ -606,3 +606,41 @@ test('a transect re-entering a stratum does not count the gap between visits', (
   // Outer covers two 2-step sections, inner one step.
   assert.ok(Math.abs(outer.areaSurveyed / inner.areaSurveyed - 4) < 0.01);
 });
+
+test('herds already counted on an earlier transect are left out', () => {
+  const accumulator = createAccumulator();
+  for (const [id, latitude] of [
+    ['image-1', -33],
+    ['image-2', -33.001],
+  ] as const) {
+    accumulator.addImage({
+      id,
+      transectId: 'transect-1',
+      cameraId: 'camera-1',
+      latitude,
+      longitude: 18,
+      altitude_agl: 100,
+      timestamp: id === 'image-1' ? 1 : 2,
+    });
+  }
+  accumulator.addAnnotation({
+    id: 'first-sighting',
+    objectId: 'first-sighting',
+    imageId: 'image-1',
+    categoryId: 'seen',
+  });
+  accumulator.addAnnotation({
+    id: 'second-sighting',
+    objectId: 'second-sighting',
+    imageId: 'image-2',
+    categoryId: 'seen',
+    crossTransect: true,
+  });
+
+  const output = accumulator.calculate();
+  assert.equal(
+    output.results.find((result) => result.categoryId === 'seen')?.animals,
+    1
+  );
+  assert.equal(output.validation.crossTransectAnnotations, 1);
+});
