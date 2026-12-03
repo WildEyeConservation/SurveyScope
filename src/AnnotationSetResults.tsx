@@ -18,10 +18,10 @@ import { useNavigate } from 'react-router-dom';
 import {
   chainsMarkedOutside,
   createStratumAssigner,
+  flatToRing,
   isAnnotationOnEffort,
   isOnEffort,
   type BoundaryStatus,
-  type LatLngRing,
 } from '../shared/boundaryStatus';
 import { neutraliseCsvRows } from '../shared/csv';
 import {
@@ -55,16 +55,6 @@ const NO_IMAGE = {
 
 const formatDistance = (distance: number | null) =>
   distance === null ? '' : Math.round(distance * 100) / 100;
-
-function flatToRing(coordinates: (number | null)[] | null | undefined) {
-  const flat = (coordinates ?? []).filter(
-    (n): n is number => typeof n === 'number' && Number.isFinite(n),
-  );
-  const ring: LatLngRing = [];
-  for (let i = 0; i + 1 < flat.length; i += 2)
-    ring.push([flat[i], flat[i + 1]]);
-  return ring.length >= 3 ? ring : null;
-}
 
 export default function AnnotationSetResults({
   show,
@@ -288,7 +278,9 @@ export default function AnnotationSetResults({
               longitude: anno.image.longitude,
               obscured: anno.obscured ?? false,
               annotator: userMap[anno.owner ?? ''] || 'Unknown',
-              isPrimary: anno.objectId === anno.id,
+              isPrimary:
+                anno.objectId === anno.id &&
+                !crossTransectChains.has(anno.objectId),
               crossTransect: crossTransectChains.has(anno.objectId ?? anno.id),
               x: anno.x,
               y: anno.y,

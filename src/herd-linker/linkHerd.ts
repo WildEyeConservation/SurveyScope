@@ -1,5 +1,6 @@
 import { generateClient } from 'aws-amplify/api';
 import type { DataClient } from '../../amplify/shared/data-schema.generated';
+import { canMarkOutsideBoundary, isMarkedOutside } from '../annotationBoundary';
 import { fetchAllPaginatedResults } from '../utils';
 import {
   herdModels,
@@ -59,6 +60,7 @@ const UPDATE_CANDIDATE = conditional('Update', 'HerdLinkCandidate');
 const UPDATE_LOCK = conditional('Update', 'HerdLinkLock', 'annotationSetId');
 const CREATE_LOCK = conditional('Create', 'HerdLinkLock', 'annotationSetId');
 const LOCK_TIMEOUT_MS = 2 * 60 * 1000;
+const WRITE_BATCH = 25;
 
 const graphqlClient = generateClient({ authMode: 'userPool' });
 
@@ -133,31 +135,80 @@ export async function claimCandidate(
   return current && isOpen(current) ? 'taken' : 'closed';
 }
 
+async function canonical(
+  client: DataClient,
+  herdId: string | null | undefined,
+): Promise<string | null> {
+  for (let hop = 0; herdId && hop < 10; hop++) {
+    const { data: herd } = await herdModels(client).Herd.get({ id: herdId });
+    if (!herd?.mergedIntoHerdId) break;
+    herdId = herd.mergedIntoHerdId;
+  }
+  return herdId ?? null;
+}
+
+const isPrimary = (a: HerdState) => a.objectId === a.id;
+
+async function markedOutside(client: DataClient, objectId: string) {
+  if (!canMarkOutsideBoundary()) return false;
+  const chain = await fetchAllPaginatedResults(
+    herdModels(client).Annotation.annotationsByObjectId,
+    { objectId, selectionSet: ['id', 'outsideBoundary'] },
+  );
+  return chain.some(isMarkedOutside);
+}
+
+// A primary counts unless its chain was marked outside the survey area.
+async function counts(client: DataClient, a: HerdState) {
+  return isPrimary(a) && !(await markedOutside(client, a.id));
+}
+
+// A sighting only counts while one of its primaries still counts.
 async function stateOf(
   client: DataClient,
   annotationIds: string[],
 ): Promise<HerdState | null> {
-  if (annotationIds.length === 0) return null;
-  const models = herdModels(client);
-  const { data } = await models.Annotation.get(
-    { id: annotationIds[0] },
-    { selectionSet: ['id', 'herdId', 'crossTransect'] },
-  );
-  let herdId = data?.herdId;
-  for (let hop = 0; herdId && hop < 10; hop++) {
-    const { data: herd } = await models.Herd.get({ id: herdId });
-    if (!herd?.mergedIntoHerdId) break;
-    herdId = herd.mergedIntoHerdId;
+  for (const id of annotationIds) {
+    const { data } = await herdModels(client).Annotation.get(
+      { id },
+      { selectionSet: ['id', 'objectId', 'herdId', 'crossTransect'] },
+    );
+    if (data && (await counts(client, data))) {
+      return { ...data, herdId: await canonical(client, data.herdId) };
+    }
   }
-  return data && { ...data, herdId };
+  return null;
 }
 
-async function herdMembers(client: DataClient, herdId: string) {
-  const rows = await fetchAllPaginatedResults(
+async function settle(writes: Promise<unknown>[]) {
+  const results = await Promise.allSettled(writes);
+  const failed = results.find((r) => r.status === 'rejected');
+  if (failed) throw (failed as PromiseRejectedResult).reason;
+}
+
+// Annotations deleted since launch are skipped so the link can finish.
+async function updateAnnotation(
+  client: DataClient,
+  input: { id: string; herdId?: string; crossTransect?: boolean },
+) {
+  const models = herdModels(client);
+  try {
+    await models.Annotation.update(input);
+  } catch (error) {
+    if (!isConditionalCheckFailed(error)) throw error;
+    const { data } = await models.Annotation.get(
+      { id: input.id },
+      { selectionSet: ['id'] },
+    );
+    if (data) throw error;
+  }
+}
+
+function herdMembers(client: DataClient, herdId: string) {
+  return fetchAllPaginatedResults(
     herdModels(client).Annotation.annotationsByHerdId,
-    { herdId, selectionSet: ['id'] },
+    { herdId, selectionSet: ['id', 'objectId', 'crossTransect'] },
   );
-  return rows.map((row) => row.id);
 }
 
 // Links that share a sighting must not interleave, even across jobs.
@@ -165,7 +216,7 @@ async function withLabelLock<T>(
   candidate: CandidateRecord,
   userId: string,
   organizationId: string,
-  work: () => Promise<T>,
+  work: (renew: () => Promise<void>) => Promise<T>,
 ): Promise<T> {
   const key = {
     annotationSetId: candidate.annotationSetId,
@@ -187,8 +238,16 @@ async function withLabelLock<T>(
       UPDATE_LOCK,
     ));
   if (!locked) throw new CandidateTakenError('busy');
+  const renew = async () => {
+    const held = await transition(
+      { ...key, lockedAt: new Date().toISOString() },
+      { lockedBy: { eq: token } },
+      UPDATE_LOCK,
+    );
+    if (!held) throw new CandidateTakenError('busy');
+  };
   try {
-    return await work();
+    return await work(renew);
   } finally {
     await transition(
       { ...key, lockedAt: new Date(0).toISOString() },
@@ -204,8 +263,8 @@ export function linkCandidate(
   userId: string,
   organizationId: string,
 ): Promise<void> {
-  return withLabelLock(candidate, userId, organizationId, () =>
-    applyLink(client, candidate, userId, organizationId),
+  return withLabelLock(candidate, userId, organizationId, (renew) =>
+    applyLink(client, candidate, userId, organizationId, renew),
   );
 }
 
@@ -214,6 +273,7 @@ async function applyLink(
   candidate: CandidateRecord,
   userId: string,
   organizationId: string,
+  renew: () => Promise<void>,
 ): Promise<void> {
   const models = herdModels(client);
   const current = await fresh(client, candidate.id);
@@ -226,18 +286,50 @@ async function applyLink(
   ]);
 
   let { herdId, absorbedHerdId } = current;
+  const supersede = async () => {
+    await transition(
+      {
+        id: current.id,
+        status: 'superseded',
+        decidedBy: userId,
+        decidedAt: new Date().toISOString(),
+      },
+      current.status === 'pending'
+        ? pendingFor(userId)
+        : { status: { eq: 'linking' } },
+    );
+    throw new CandidateTakenError('superseded');
+  };
+  if (!earlier || !later) {
+    const target = herdId ? await canonical(client, herdId) : null;
+    const laterIds = new Set(current.laterAnnotationIds);
+    let represented = false;
+    if (current.status === 'linking' && later && target) {
+      for (const a of await herdMembers(client, target)) {
+        if (
+          !a.crossTransect &&
+          !laterIds.has(a.id) &&
+          (await counts(client, a))
+        ) {
+          represented = true;
+          break;
+        }
+      }
+    }
+    if (!represented) {
+      if (current.status === 'linking' && target) {
+        await settle(
+          current.laterAnnotationIds.map((id) =>
+            updateAnnotation(client, { id, crossTransect: false }),
+          ),
+        );
+      }
+      await supersede();
+    }
+  }
   if (current.status === 'pending') {
     if (later?.crossTransect && later.herdId !== earlier?.herdId) {
-      await transition(
-        {
-          id: current.id,
-          status: 'superseded',
-          decidedBy: userId,
-          decidedAt: new Date().toISOString(),
-        },
-        pendingFor(userId),
-      );
-      throw new CandidateTakenError('superseded');
+      await supersede();
     }
     herdId = earlier?.herdId ?? later?.herdId ?? null;
     let created: string | null = null;
@@ -271,48 +363,66 @@ async function applyLink(
     }
   }
   if (!herdId) throw new Error('Interrupted link has no herd');
-  if (
-    current.status === 'linking' &&
-    later?.crossTransect &&
-    later.herdId !== herdId &&
-    later.herdId !== absorbedHerdId
-  ) {
-    await transition(
-      {
-        id: current.id,
-        status: 'superseded',
-        decidedAt: new Date().toISOString(),
-      },
-      { status: { eq: 'linking' } },
-    );
-    throw new CandidateTakenError('superseded');
-  }
 
-  const moving = new Set(current.laterAnnotationIds);
-  if (absorbedHerdId) {
-    for (const id of await herdMembers(client, absorbedHerdId)) moving.add(id);
+  // Herds may have changed since an interrupted link started.
+  let target = (await canonical(client, herdId))!;
+  const absorbed = new Set<string>();
+  const saved = await canonical(client, absorbedHerdId);
+  if (saved) absorbed.add(saved);
+  if (earlier?.herdId && earlier.herdId !== target) {
+    absorbed.add(target);
+    target = earlier.herdId;
   }
-  await Promise.all([
-    ...current.earlierAnnotationIds.map((id) =>
-      models.Annotation.update({ id, herdId }),
-    ),
-    ...[...moving].map((id) =>
-      models.Annotation.update({ id, herdId, crossTransect: true }),
-    ),
-  ]);
-  if (!earlier?.crossTransect) {
+  if (later?.herdId && later.herdId !== target && !absorbed.has(later.herdId)) {
+    if (later.crossTransect) await supersede();
+    absorbed.add(later.herdId);
+  }
+  absorbed.delete(target);
+
+  // Merge pointers go first so a retry still resolves every absorbed herd.
+  for (const id of absorbed) {
+    await models.Herd.update({ id, mergedIntoHerdId: target });
+  }
+  const sources = new Set(absorbed);
+  for (const id of [absorbedHerdId, herdId]) {
+    if (id && id !== target) sources.add(id);
+  }
+  const moving = new Set(current.laterAnnotationIds);
+  for (const id of sources) {
+    for (const member of await herdMembers(client, id)) moving.add(member.id);
+  }
+  for (const id of current.earlierAnnotationIds) moving.delete(id);
+  const writes = [
+    ...current.earlierAnnotationIds.map((id) => ({ id, herdId: target })),
+    ...[...moving].map((id) => ({ id, herdId: target, crossTransect: true })),
+  ];
+  for (let i = 0; i < writes.length; i += WRITE_BATCH) {
+    await renew();
+    await settle(
+      writes
+        .slice(i, i + WRITE_BATCH)
+        .map((input) => updateAnnotation(client, input)),
+    );
+  }
+  await renew();
+  if (earlier && !earlier.crossTransect) {
     await models.Herd.update({
-      id: herdId,
+      id: target,
       mainTransectId: current.earlierTransectId,
     });
   }
-  if (absorbedHerdId) {
-    await models.Herd.update({ id: absorbedHerdId, mergedIntoHerdId: herdId });
-  }
-  await transition(
-    { id: current.id, status: 'linked', decidedAt: new Date().toISOString() },
+  const linked = await transition(
+    {
+      id: current.id,
+      status: 'linked',
+      herdId: target,
+      decidedAt: new Date().toISOString(),
+    },
     { status: { eq: 'linking' } },
   );
+  if (!linked && (await fresh(client, current.id))?.status !== 'linked') {
+    throw new CandidateTakenError('taken');
+  }
 }
 
 export async function rejectCandidate(

@@ -830,14 +830,14 @@ const schema = a
         index('jobId').queryField('individualIdTransectsByJobId'),
         index('projectId').queryField('individualIdTransectsByProjectId'),
       ]),
-    // mainTransectId is the transect of the first sighting.
     Herd: a
       .model({
         projectId: a.id().required(),
         annotationSetId: a.id().required(),
         categoryId: a.id().required(),
+        // Transect where the herd was first seen.
         mainTransectId: a.id().required(),
-        // Members still pointing here belong to that herd.
+        // Existing member references resolve to the merge target.
         mergedIntoHerdId: a.id(),
         linkedBy: a.string(),
         group: a.string(),

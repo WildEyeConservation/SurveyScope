@@ -76,6 +76,7 @@ export default function HerdLinker({
       annotations: inputs.annotations,
       categoryId: category.id,
       excludedImageIds: inputs.excludedImageIds,
+      stratumOf: inputs.stratumOf,
       isBlocked: blockedBy(inputs.existing),
     });
     return {

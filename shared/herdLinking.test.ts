@@ -19,7 +19,6 @@ const camera = {
   tiltDegrees: 0,
 };
 
-// Transect 1 flies west at y=0, transect 2 flies east at y=500 m, 10 s per 100 m.
 function image(
   id: string,
   transectId: string,
@@ -115,7 +114,6 @@ test('a herd that could have moved between transects becomes a candidate', () =>
 });
 
 test('a herd that moved further than a burst plus walking is not offered', () => {
-  // The transects are 750 m apart.
   const quick = images.map((i) =>
     i.transectId === 't2'
       ? { ...i, timestamp: i.timestamp! - 20, latitude: i.latitude! + 250 * M }
@@ -254,6 +252,91 @@ test('pieces of one survey line count as one line', () => {
   );
   assert.equal(lines.get('b'), lines.get('b2'));
   assert.equal(Math.abs(lines.get('c')! - lines.get('a')!), 2);
+});
+
+test('pieces of the same line are not paired', () => {
+  const { candidates } = findHerdCandidates({
+    images: [...images, ...line('t2x', 505, 1300)],
+    cameras: [camera],
+    annotations: [...herd('b', 't2b', 5), ...herd('c', 't2x-1', 5)],
+    categoryId: 'buffalo',
+  });
+  assert.equal(candidates.length, 0);
+});
+
+test('a herd on a camera track Jolly drops within its stratum is not offered', () => {
+  const herdImage = images.find((i) => i.id === 't1b')!;
+  const run = (stratumOf: (lat: number, lng: number) => string | null) =>
+    findHerdCandidates({
+      images,
+      cameras: [camera],
+      annotations: [...herd('a', 't1b', 6), ...herd('b', 't2b', 5)],
+      categoryId: 'buffalo',
+      stratumOf,
+    }).candidates.length;
+  assert.equal(
+    run(() => 's1'),
+    1,
+  );
+  assert.equal(
+    run((_, lng) => (lng === herdImage.longitude ? 's2' : 's1')),
+    0,
+  );
+  assert.equal(
+    run((_, lng) => (lng === herdImage.longitude ? null : 's1')),
+    0,
+  );
+});
+
+test('a herd on a strip Jolly gives no area is not offered', () => {
+  const extra = image('t1d', 't1', 650, 0, 1030);
+  const inS2 = new Set(
+    [images.find((i) => i.id === 't1b')!, extra].map((i) => i.longitude),
+  );
+  const run = (
+    survey: HerdImage[],
+    stratumOf?: (lat: number, lng: number) => string | null,
+  ) =>
+    findHerdCandidates({
+      images: survey,
+      cameras: [camera],
+      annotations: [...herd('a', 't1b', 6), ...herd('b', 't2b', 5)],
+      categoryId: 'buffalo',
+      stratumOf,
+    }).candidates.length;
+  assert.equal(run([...images, extra]), 1);
+  assert.equal(
+    run([...images, extra], (_, lng) => (inS2.has(lng) ? 's2' : 's1')),
+    0,
+  );
+  assert.equal(
+    run(
+      images.map((i) =>
+        i.transectId === 't1' ? { ...i, altitude_agl: 0 } : i,
+      ),
+    ),
+    0,
+  );
+});
+
+test('tied timestamps split a strip the way Jolly does', () => {
+  const track = [
+    image('p', 't1', 1000, 0, 1000),
+    image('q', 't1', 900, 0, 1010),
+    image('r', 't1', 800, 0, 1020),
+    image('k', 't1', 750, 0, 1020),
+  ];
+  const inA = new Set(
+    ['q', 'r'].map((id) => track.find((i) => i.id === id)!.longitude),
+  );
+  const { candidates } = findHerdCandidates({
+    images: [...track, ...images.filter((i) => i.transectId === 't2')],
+    cameras: [camera],
+    annotations: [...herd('a', 'q', 6), ...herd('b', 't2b', 5)],
+    categoryId: 'buffalo',
+    stratumOf: (_, lng) => (inA.has(lng) ? 'a' : 'b'),
+  });
+  assert.equal(candidates.length, 0);
 });
 
 test('a line flown in a later session does not compete with a quick match', () => {

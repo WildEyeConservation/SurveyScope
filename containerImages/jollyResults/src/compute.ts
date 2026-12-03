@@ -77,6 +77,17 @@ function unitKey(transectId: string, stratumId: string): string {
   return `${transectId}\u0000${stratumId}`;
 }
 
+// Ties break on id so Herd Linker can number tracks the same way.
+function byTimeThenId(
+  first: { timestamp: number; id: string },
+  second: { timestamp: number; id: string }
+): number {
+  if (first.timestamp !== second.timestamp) {
+    return first.timestamp - second.timestamp;
+  }
+  return first.id < second.id ? -1 : first.id > second.id ? 1 : 0;
+}
+
 function cameraStripKey(unitKey: string, cameraId: string): string {
   return `${unitKey}\u0000${cameraId}`;
 }
@@ -292,7 +303,6 @@ export class SurveyAccumulator {
         this.validation.annotationsMarkedOutside += 1;
         continue;
       }
-      // Already counted on the transect where the herd was seen first.
       if (this.chainsCrossTransect.has(objectId)) {
         this.validation.crossTransectAnnotations += 1;
         continue;
@@ -492,7 +502,7 @@ export class SurveyAccumulator {
     }
     for (const track of tracks.values()) {
       track
-        .sort((first, second) => first.timestamp - second.timestamp)
+        .sort(byTimeThenId)
         .forEach((image, index) => {
           image.sequence = index;
         });
@@ -577,9 +587,7 @@ export class SurveyAccumulator {
     const camera = this.cameraMap.get(cameraId);
     if (!camera || images.length < 2) return null;
 
-    const orderedImages = [...images].sort(
-      (first, second) => first.timestamp - second.timestamp
-    );
+    const orderedImages = [...images].sort(byTimeThenId);
     const deltas = orderedImages
       .slice(1)
       .map(

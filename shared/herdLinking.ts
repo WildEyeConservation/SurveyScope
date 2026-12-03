@@ -84,7 +84,7 @@ function toLocal(lat: number, lng: number, lat0: number): [number, number] {
   ];
 }
 
-// Require the position and camera inputs Jolly uses.
+// Match Jolly's image eligibility rules.
 function isCountable(image: HerdImage, camera: HerdCamera | undefined) {
   return (
     !!image.transectId &&
@@ -100,6 +100,69 @@ function isCountable(image: HerdImage, camera: HerdCamera | undefined) {
     camera.sensorWidthMm! > 0 &&
     Number.isFinite(camera.tiltDegrees)
   );
+}
+
+function trimmedMean(values: number[]): number {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const trim = Math.floor(sorted.length * 0.2);
+  const kept = sorted.slice(trim, sorted.length - trim);
+  const used = kept.length > 0 ? kept : sorted;
+  return used.reduce((sum, value) => sum + value, 0) / used.length;
+}
+
+// Mirrors Jolly's calculateCameraStrip: a strip counts only when it covers positive area.
+function usableStrips(
+  images: HerdImage[],
+  stripOf: (image: HerdImage) => string,
+): Set<string> {
+  const byTime = [...images].sort(
+    (a, b) =>
+      a.timestamp! - b.timestamp! || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
+  );
+  const sequence = new Map<string, number>();
+  const trackLength = new Map<string, number>();
+  const strips = new Map<string, HerdImage[]>();
+  for (const image of byTime) {
+    const track = `${image.transectId}|${image.cameraId}`;
+    const index = trackLength.get(track) ?? 0;
+    sequence.set(image.id, index);
+    trackLength.set(track, index + 1);
+    const key = stripOf(image);
+    const strip = strips.get(key) ?? [];
+    strip.push(image);
+    strips.set(key, strip);
+  }
+  const usable = new Set<string>();
+  for (const [key, strip] of strips) {
+    if (!strip.some((image) => image.altitude_agl! > 0)) continue;
+    const deltas = strip
+      .slice(1)
+      .map((image, i) => image.timestamp! - strip[i].timestamp!)
+      .filter((delta) => delta > 0);
+    const meanDelta = trimmedMean(deltas);
+    let start = strip[0];
+    for (let i = 1; i <= strip.length; i++) {
+      const current = strip[i];
+      const previous = strip[i - 1];
+      const breaks =
+        !current ||
+        (meanDelta > 0 &&
+          current.timestamp! - previous.timestamp! > 3 * meanDelta) ||
+        sequence.get(current.id) !== sequence.get(previous.id)! + 1;
+      if (!breaks) continue;
+      if (
+        previous !== start &&
+        (previous.latitude !== start.latitude ||
+          previous.longitude !== start.longitude)
+      ) {
+        usable.add(key);
+        break;
+      }
+      start = current;
+    }
+  }
+  return usable;
 }
 
 // Heading in radians, clockwise from north.
@@ -261,22 +324,28 @@ export function findSightings(input: {
   annotations: HerdAnnotation[];
   categoryId: string;
   excludedImageIds?: Set<string>;
+  stratumOf?: (latitude: number, longitude: number) => string | null;
 }): Sighting[] {
   const camerasById = new Map(input.cameras.map((c) => [c.id, c]));
-  let images = input.images.filter(
-    (image) =>
-      isCountable(image, camerasById.get(image.cameraId ?? '')) &&
-      !input.excludedImageIds?.has(image.id),
-  );
-  // Jolly drops camera tracks with fewer than two images.
-  const trackSizes = new Map<string, number>();
-  for (const image of images) {
-    const key = `${image.transectId}|${image.cameraId}`;
-    trackSizes.set(key, (trackSizes.get(key) ?? 0) + 1);
-  }
-  images = images.filter(
-    (image) => trackSizes.get(`${image.transectId}|${image.cameraId}`)! >= 2,
-  );
+  const stratumOf = new Map<string, string>();
+  let images = input.images.filter((image) => {
+    if (
+      !isCountable(image, camerasById.get(image.cameraId ?? '')) ||
+      input.excludedImageIds?.has(image.id)
+    ) {
+      return false;
+    }
+    const stratum = input.stratumOf
+      ? input.stratumOf(image.latitude!, image.longitude!)
+      : '';
+    if (stratum === null) return false;
+    stratumOf.set(image.id, stratum);
+    return true;
+  });
+  const strip = (image: HerdImage) =>
+    `${image.transectId}|${stratumOf.get(image.id)}|${image.cameraId}`;
+  const usable = usableStrips(images, strip);
+  images = images.filter((image) => usable.has(strip(image)));
   if (images.length === 0) return [];
   const imagesById = new Map(images.map((image) => [image.id, image]));
   const allImages = new Map(input.images.map((image) => [image.id, image]));
@@ -403,9 +472,8 @@ export function pairSightings(
   for (const earlier of sightings) {
     for (const later of sightings) {
       if (earlier.transectId === later.transectId) continue;
-      if (Math.abs(later.line - earlier.line) > 1) continue;
+      if (Math.abs(later.line - earlier.line) !== 1) continue;
       const deltaSeconds = later.time - earlier.time;
-      // The next line is reached within the rest of one line, a turn and the next line.
       if (
         deltaSeconds <= 0 ||
         deltaSeconds > earlier.transectSeconds + later.transectSeconds + TURN_S
@@ -448,6 +516,7 @@ export function findHerdCandidates(input: {
   annotations: HerdAnnotation[];
   categoryId: string;
   excludedImageIds?: Set<string>;
+  stratumOf?: (latitude: number, longitude: number) => string | null;
   isBlocked?: (earlier: Sighting, later: Sighting) => boolean;
 }): { sightings: Sighting[]; candidates: HerdCandidate[] } {
   const sightings = findSightings(input);

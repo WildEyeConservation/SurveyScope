@@ -1,5 +1,10 @@
 import type { DataClient } from '../../amplify/shared/data-schema.generated';
-import { isOnEffort, type BoundaryStatus } from '../../shared/boundaryStatus';
+import {
+  createStratumAssigner,
+  flatToRing,
+  isOnEffort,
+  type BoundaryStatus,
+} from '../../shared/boundaryStatus';
 import type {
   HerdAnnotation,
   HerdCamera,
@@ -19,6 +24,7 @@ export type HerdLinkInputs = {
   images: HerdImage[];
   cameras: HerdCamera[];
   excludedImageIds: Set<string>;
+  stratumOf?: (latitude: number, longitude: number) => string | null;
   existing: ExistingCandidate[];
   activeCategoryIds: Set<string>;
 };
@@ -71,11 +77,11 @@ type JobRecord = {
 };
 export type HerdState = {
   id: string;
+  objectId?: string | null;
   herdId?: string | null;
   crossTransect?: boolean | null;
 };
 
-// Not in the generated client types until the backend deploys.
 type HerdModels = {
   Herd: {
     create(input: Fields): Result<HerdRecord>;
@@ -109,6 +115,10 @@ type HerdModels = {
     get(input: { id: string }, options?: Fields): Result<HerdState>;
     update(input: Fields): Result<HerdState>;
     annotationsByHerdId(input: Fields, options?: Fields): ListResult<HerdState>;
+    annotationsByObjectId(
+      input: Fields,
+      options?: Fields,
+    ): ListResult<{ id: string; outsideBoundary?: boolean | null }>;
   };
 };
 
@@ -172,13 +182,17 @@ export async function loadHerdLinkInputs(
     }),
     fetchAllPaginatedResults(client.models.Stratum.strataByProjectId, {
       projectId,
-      selectionSet: ['id', 'offEffort'] as const,
+      selectionSet: ['id', 'offEffort', 'coordinates'] as const,
     }),
     loadDecisions(client, projectId, annotationSetId),
   ]);
 
   const offEffortStrata = new Set(
     strata.filter((s) => s.offEffort).map((s) => s.id),
+  );
+  const onEffort = strata.filter((s) => !s.offEffort);
+  const assignStratum = createStratumAssigner(
+    onEffort.map((s) => flatToRing(s.coordinates)),
   );
   const offEffortTransects = new Set(
     transects.filter((t) => offEffortStrata.has(t.stratumId)).map((t) => t.id),
@@ -217,6 +231,12 @@ export async function loadHerdLinkInputs(
     images: images as HerdImage[],
     cameras,
     excludedImageIds,
+    stratumOf: onEffort.length
+      ? (latitude, longitude) => {
+          const index = assignStratum(latitude, longitude);
+          return index === null ? null : onEffort[index].id;
+        }
+      : undefined,
     ...decisions,
   };
 }
@@ -229,7 +249,6 @@ function isOpenJob(job: JobRecord) {
   );
 }
 
-// Open jobs and earlier decisions for a set, read fresh so a launch never repeats them.
 export async function loadDecisions(
   client: DataClient,
   projectId: string,
