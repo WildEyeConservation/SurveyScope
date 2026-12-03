@@ -1,7 +1,14 @@
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { LogOut, RotateCcw, SearchCheck, Share2 } from 'lucide-react';
-import { useContext, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import {
   GlobalContext,
@@ -19,6 +26,7 @@ import type {
   NeighbourImageLookup,
   OtherViewsHandler,
   TaskAcknowledgement,
+  TestCounterSlot,
   ViewerFocus,
 } from './annotationTypes';
 import MapLibreAnnotator from './annotator/MapLibreAnnotator';
@@ -52,6 +60,8 @@ interface AnnotationSessionProps {
   queueId?: string;
   observationId?: string;
   observationSource?: string;
+  testCounter?: TestCounterSlot;
+  isSkipped?: () => boolean;
   allowOutside?: boolean;
   categories: CategoryType[];
   hideFnAnnotations?: boolean;
@@ -86,6 +96,8 @@ function AnnotationSession(props: AnnotationSessionProps) {
     queueId,
     observationId,
     observationSource,
+    testCounter,
+    isSkipped,
     allowOutside,
     categories,
     hideFnAnnotations,
@@ -117,6 +129,8 @@ function AnnotationSession(props: AnnotationSessionProps) {
     queueId,
     observationId,
     observationSource,
+    testCounter,
+    isSkipped,
   });
 
   return (
@@ -169,6 +183,7 @@ export default function AnnotationWorkspace(props: AnnotationWorkspaceProps) {
     hideZoomSetting = false,
     queueId,
     observationId,
+    testCounter,
     revalidate,
     taskTag,
     isFalseNegatives,
@@ -190,6 +205,9 @@ export default function AnnotationWorkspace(props: AnnotationWorkspaceProps) {
   const ackRef = useRef(ack);
   nextRef.current = next;
   ackRef.current = ack;
+  const [skipPending, setSkipPending] = useState(false);
+  const skippedRef = useRef(false);
+  const isSkipped = useCallback(() => skippedRef.current, []);
 
   // Another user may annotate a queued location before it becomes visible.
   useEffect(() => {
@@ -202,7 +220,9 @@ export default function AnnotationWorkspace(props: AnnotationWorkspaceProps) {
         if (cancelled || localAnnotationCreated.current) return;
         if (!isValid) {
           ackRef.current?.();
-          nextRef.current?.();
+          skippedRef.current = true;
+          if (nextRef.current) nextRef.current({ skipped: true });
+          else setSkipPending(true);
         }
       })
       .catch((error: unknown) => {
@@ -215,6 +235,12 @@ export default function AnnotationWorkspace(props: AnnotationWorkspaceProps) {
       cancelled = true;
     };
   }, [visible, revalidate]);
+
+  useEffect(() => {
+    if (!skipPending || !visible || !next) return;
+    setSkipPending(false);
+    next({ skipped: true });
+  }, [skipPending, visible, next]);
 
   const { currentTaskTag, isAnnotatePath, myMembershipHook } =
     useContext(UserContext)!;
@@ -509,6 +535,8 @@ export default function AnnotationWorkspace(props: AnnotationWorkspaceProps) {
       queueId={queueId}
       observationId={observationId}
       observationSource={source}
+      testCounter={testCounter}
+      isSkipped={isSkipped}
       allowOutside={allowOutside}
       categories={filteredCategories}
       hideFnAnnotations={hideFnAnnotations}
@@ -534,6 +562,8 @@ export default function AnnotationWorkspace(props: AnnotationWorkspaceProps) {
       active={visible}
       onAnnotationCreate={() => {
         localAnnotationCreated.current = true;
+        skippedRef.current = false;
+        setSkipPending(false);
       }}
     >
       {embedded ? (

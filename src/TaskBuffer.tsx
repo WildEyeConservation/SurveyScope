@@ -13,6 +13,8 @@ export type Identifiable = TaskPayload & {
 
 export type FetcherType<T extends TaskPayload = TaskPayload> = () => Promise<T>;
 
+const STANDBY_RETRY_MS = 5000;
+
 export type BeforeNextDecision<T extends TaskPayload> =
   | { kind: 'insert'; task: T }
   | { kind: 'promote-standby'; overrides?: Partial<T> }
@@ -23,7 +25,8 @@ export type BeforeNextDecision<T extends TaskPayload> =
 export type BufferedTaskProps<T extends TaskPayload = TaskPayload> = T & {
   id: string;
   visible: boolean;
-  next?: () => void;
+  /** `skipped` is set only for automatic skips. */
+  next?: (options?: { skipped?: boolean }) => void;
   prev?: () => void;
 };
 
@@ -44,7 +47,7 @@ interface TaskBufferProps<T extends TaskPayload> {
   beforeNext?: (
     task: T & { id: string },
     index: number,
-    context: { standbyReady: boolean },
+    context: { standbyReady: boolean; skipped: boolean },
   ) => Promise<BeforeNextDecision<T>>;
   /** Renders one buffered task. Receives the fetched task fields plus navigation props. */
   renderTask: (task: BufferedTaskProps<T>) => React.ReactNode;
@@ -75,6 +78,7 @@ export function TaskBuffer<T extends TaskPayload>({
     [],
   );
   const [waitingCount, setWaitingCount] = useState<number>(0);
+  const [standbyRetry, setStandbyRetry] = useState(0);
   const advancingRef = useRef(false);
   const { setJobsCompleted } = useContext(UserContext)!;
 
@@ -120,6 +124,7 @@ export function TaskBuffer<T extends TaskPayload>({
     if (!standbyFetcher || standbyBuffer.length >= standbyN) return;
 
     let cancelled = false;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
     standbyFetcher()
       .then((props) => {
         if (!cancelled && props) {
@@ -130,15 +135,19 @@ export function TaskBuffer<T extends TaskPayload>({
         }
       })
       .catch((error) => {
-        if (!cancelled) {
-          console.error('Standby task fetch failed', error);
-        }
+        if (cancelled) return;
+        console.error('Standby task fetch failed', error);
+        retryTimer = setTimeout(
+          () => setStandbyRetry((n) => n + 1),
+          STANDBY_RETRY_MS,
+        );
       });
 
     return () => {
       cancelled = true;
+      clearTimeout(retryTimer);
     };
-  }, [standbyBuffer.length, standbyFetcher, standbyN]);
+  }, [standbyBuffer.length, standbyFetcher, standbyN, standbyRetry]);
 
   const subsetStart = Math.max(index - historyN, 0);
   const subset = buffer.slice(subsetStart, index + preloadN);
@@ -206,13 +215,15 @@ export function TaskBuffer<T extends TaskPayload>({
               visible: visible && isCurrent,
               next:
                 !isStandby && subsetIndex < subset.length - 1
-                  ? async () => {
+                  ? async (options?: { skipped?: boolean }) => {
                       if (advancingRef.current) return;
                       advancingRef.current = true;
                       try {
                         const decision = beforeNext
                           ? await beforeNext(entry, index, {
                               standbyReady: standbyBuffer.length > 0,
+                              // Hotkeys may pass an event here.
+                              skipped: options?.skipped === true,
                             })
                           : null;
                         if (decision?.kind === 'insert') {

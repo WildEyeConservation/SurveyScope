@@ -2,6 +2,7 @@ import { useCallback, useContext, useMemo, useRef } from 'react';
 import type {
   AnnotationLocation,
   TaskAcknowledgement,
+  TestCounterSlot,
 } from './annotationTypes';
 import { prefetchPlanner } from './annotator/prefetchPlanner';
 import { GlobalContext, ImageContext, ProjectContext } from './Context';
@@ -32,6 +33,7 @@ interface UseCreateObservationProps {
   observationId?: string;
   /** Optional source tag for the observation (e.g., 'manual-false-negative') */
   observationSource?: string;
+  testCounter?: TestCounterSlot;
 }
 
 // Time limits in milliseconds (matching server-side validation)
@@ -51,6 +53,7 @@ export default function useCreateObservation(props: UseCreateObservationProps) {
     queueId,
     observationId,
     observationSource,
+    testCounter,
   } = props;
   const annotationSetId = location?.annotationSetId;
   const id = location?.id;
@@ -145,6 +148,10 @@ export default function useCreateObservation(props: UseCreateObservationProps) {
         const persistedAnnotationSetId = annotationSetToUse ?? annotationSetId;
         loadMetricsRef.current ??= tileLoadStats.take(id);
         const loadMetrics = loadMetricsRef.current;
+        const counter =
+          testCounter?.value === undefined
+            ? testCounter?.snapshot
+            : testCounter;
         const input = {
           ...(observationId ? { id: observationId } : {}),
           annotationSetId: persistedAnnotationSetId,
@@ -170,6 +177,8 @@ export default function useCreateObservation(props: UseCreateObservationProps) {
           projectId: project.id,
           queueId: queueId || undefined,
           source: observationSource,
+          testCounter: counter?.value,
+          testingOn: counter?.testingOn,
           group: project.organizationId,
           ...(loadMetrics ? { loadMetrics: JSON.stringify(loadMetrics) } : {}),
         };
@@ -244,6 +253,7 @@ export default function useCreateObservation(props: UseCreateObservationProps) {
       queueId,
       observationId,
       observationSource,
+      testCounter,
       client,
       ack,
     ],

@@ -8,7 +8,19 @@ import {
 } from 'react';
 import { GlobalContext, ProjectContext } from './Context';
 import type { Identifiable } from './TaskBuffer';
+import { awaitLatest, dataOrThrow, retryUntilDone } from './retryUntilDone';
 import { fetchAllPaginatedResults } from './utils';
+
+// Pagination ignores GraphQL errors.
+function strict<A extends unknown[], R extends { errors?: unknown }>(
+  query: (...args: A) => Promise<R>,
+) {
+  return async (...args: A) => {
+    const result = await query(...args);
+    dataOrThrow(result as never);
+    return result;
+  };
+}
 
 export type TestCandidate = {
   locationId: string;
@@ -22,7 +34,7 @@ export type CandidateFilter = (entry: TestCandidate) => Promise<boolean>;
 export default function useTesting(
   acceptRef?: MutableRefObject<CandidateFilter | undefined>,
 ) {
-  const { currentPM, project, categoriesHook } = useContext(ProjectContext)!;
+  const { currentPM, categoriesHook } = useContext(ProjectContext)!;
   const { client } = useContext(GlobalContext)!;
 
   // Use ref for index to prevent race conditions when multiple fetcher calls happen concurrently
@@ -34,6 +46,10 @@ export default function useTesting(
   const currentLocation = useRef<TestCandidate | null>(null);
 
   useEffect(() => {
+    let active = true;
+    const cancelled = () => !active;
+    primaryCandidates.current = [];
+
     async function setup() {
       if (currentPM.queueId) {
         client.models.Queue.get({ id: currentPM.queueId }).then(({ data }) => {
@@ -41,31 +57,45 @@ export default function useTesting(
         });
       }
 
-      const { data: config } = await client.models.ProjectTestConfig.get({
-        projectId: project.id,
-      });
-
-      if (!config) {
-        return;
-      }
-
-      const presets = await fetchAllPaginatedResults(
-        client.models.TestPresetProject.testPresetsByProjectId,
-        {
-          projectId: project.id,
-          selectionSet: ['testPresetId'],
-        },
+      const config = await retryUntilDone(
+        async () =>
+          dataOrThrow(
+            await client.models.ProjectTestConfig.get({
+              projectId: currentPM.projectId,
+            }),
+          ),
+        cancelled,
+        'Loading the test config',
       );
+      if (!config || cancelled()) return;
 
-      await fetchPrimaryLocations(presets);
+      const candidates = await retryUntilDone(
+        () => fetchPrimaryLocations(),
+        cancelled,
+        'Loading test locations',
+      );
+      if (candidates && !cancelled()) primaryCandidates.current = candidates;
     }
 
     setupPromiseRef.current = setup();
-  }, [currentPM]);
+    return () => {
+      active = false;
+    };
+    // Membership refetches change object identity.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentPM.projectId, currentPM.userId, currentPM.queueId]);
 
-  async function fetchPrimaryLocations(presets: { testPresetId: string }[]) {
+  async function fetchPrimaryLocations(): Promise<TestCandidate[]> {
+    const presets = await fetchAllPaginatedResults(
+      strict(client.models.TestPresetProject.testPresetsByProjectId),
+      {
+        projectId: currentPM.projectId,
+        selectionSet: ['testPresetId'],
+      },
+    );
+
     const testedLocations = await fetchAllPaginatedResults(
-      client.models.TestResult.testResultsByUserId,
+      strict(client.models.TestResult.testResultsByUserId),
       {
         userId: currentPM.userId,
         selectionSet: [
@@ -96,7 +126,7 @@ export default function useTesting(
     const testLocations = [];
     for (const preset of presets) {
       const locations = await fetchAllPaginatedResults(
-        client.models.TestPresetLocation.locationsByTestPresetId,
+        strict(client.models.TestPresetLocation.locationsByTestPresetId),
         {
           testPresetId: preset.testPresetId,
           selectionSet: ['locationId', 'createdAt', 'annotationSetId'] as const,
@@ -144,7 +174,7 @@ export default function useTesting(
       }
     }
 
-    primaryCandidates.current = locations.map((l) => ({
+    return locations.map((l) => ({
       locationId: l.locationId,
       annotationSetId: l.annotationSetId,
       testPresetId: l.testPresetId,
@@ -169,8 +199,10 @@ export default function useTesting(
       const currentIndex = (startIndex + attempt) % length;
       const entry = candidateEntries[currentIndex];
       const categoryCounts = await fetchAllPaginatedResults(
-        client.models.LocationAnnotationCount
-          .categoryCountsByLocationIdAndAnnotationSetId,
+        strict(
+          client.models.LocationAnnotationCount
+            .categoryCountsByLocationIdAndAnnotationSetId,
+        ),
         {
           locationId: entry.locationId,
           annotationSetId: { eq: entry.annotationSetId },
@@ -245,7 +277,7 @@ export default function useTesting(
   }, [getTestLocation, zoom]);
 
   const fetchWhenReady = useCallback(async (): Promise<Identifiable | null> => {
-    await setupPromiseRef.current;
+    await awaitLatest(setupPromiseRef);
     if (primaryCandidates.current.length === 0) return null;
     /*
     The survey's categories load asynchronously and read as an empty array until
@@ -264,7 +296,10 @@ export default function useTesting(
     return fetcher();
   }, [fetcher, categoriesHook.data]);
 
+  const ready = useCallback(() => awaitLatest(setupPromiseRef), []);
+
   return {
+    ready,
     fetcher: fetchWhenReady,
     fetchedLocation: currentLocation.current,
   };

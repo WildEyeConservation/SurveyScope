@@ -35,6 +35,7 @@ Obviously, the hook needs access to an attribute indicating whether the componen
 We also need to hook into the onNext function, we do this by taking onNext as an input and yielding an instrumented version of onNext as output
 */
 
+// eslint-disable-next-line react-refresh/only-export-components
 export default function useAckOnTimeout({
   next,
   visible,
@@ -89,6 +90,7 @@ export default function useAckOnTimeout({
     // Capture the submit time now — the ack fires 2s later (grace period for
     // paging back), and observation timing must not include that delay.
     const submittedAt = Date.now();
+    clearTimeout(timer);
     setTimer(
       window.setTimeout(() => {
         void Promise.resolve(ack(submittedAt)).catch((error) => {
@@ -143,7 +145,7 @@ export default function useAckOnTimeout({
         navigate('/surveys');
       }, QUEUE_WAIT_TIMEOUT);
     }
-  }, [next, ack, navigate, waiting]);
+  }, [next, ack, navigate, waiting, timer]);
 
   useEffect(() => {
     // If the component was hidden but is now visible and there is a timer running, cancel the timer.
