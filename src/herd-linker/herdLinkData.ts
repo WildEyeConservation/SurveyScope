@@ -241,7 +241,7 @@ export async function loadHerdLinkInputs(
   };
 }
 
-function isOpenJob(job: JobRecord) {
+export function isOpenJob(job: JobRecord) {
   return (
     job.status === 'active' ||
     (job.status === 'launching' &&

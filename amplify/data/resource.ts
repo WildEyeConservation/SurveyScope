@@ -98,6 +98,7 @@ const schema = a
         cameras: a.hasMany('Camera', 'projectId'),
         transects: a.hasMany('Transect', 'projectId'),
         individualIdJobs: a.hasMany('IndividualIdJob', 'projectId'),
+        herdLinkJobs: a.hasMany('HerdLinkJob', 'projectId'),
         strata: a.hasMany('Stratum', 'projectId'),
         jollyResultsMemberships: a.hasMany(
           'JollyResultsMembership',
@@ -846,6 +847,7 @@ const schema = a
     HerdLinkJob: a
       .model({
         projectId: a.id().required(),
+        project: a.belongsTo('Project', 'projectId'),
         annotationSetId: a.id().required(),
         categoryId: a.id().required(),
         name: a.string().required(),
@@ -882,7 +884,7 @@ const schema = a
         earlierCount: a.integer(),
         laterCount: a.integer(),
         order: a.integer(),
-        // pending | linking | linked | rejected | superseded
+        // pending | linking | linked | rejected | superseded | cancelled
         status: a.string().default('pending'),
         assignedUserId: a.string(),
         assignedAt: a.datetime(),

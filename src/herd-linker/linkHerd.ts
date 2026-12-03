@@ -4,6 +4,7 @@ import { canMarkOutsideBoundary, isMarkedOutside } from '../annotationBoundary';
 import { fetchAllPaginatedResults } from '../utils';
 import {
   herdModels,
+  loadJobCandidates,
   type CandidateRecord,
   type HerdState,
 } from './herdLinkData';
@@ -59,6 +60,7 @@ const conditional = (
 const UPDATE_CANDIDATE = conditional('Update', 'HerdLinkCandidate');
 const UPDATE_LOCK = conditional('Update', 'HerdLinkLock', 'annotationSetId');
 const CREATE_LOCK = conditional('Create', 'HerdLinkLock', 'annotationSetId');
+const UPDATE_JOB = conditional('Update', 'HerdLinkJob');
 const LOCK_TIMEOUT_MS = 2 * 60 * 1000;
 const WRITE_BATCH = 25;
 
@@ -449,16 +451,81 @@ export async function rejectCandidate(
   }
 }
 
+export function completeJob(jobId: string) {
+  return transition(
+    { id: jobId, status: 'completed' },
+    { status: { eq: 'active' } },
+    UPDATE_JOB,
+  );
+}
+
 export async function completeJobIfDone(
-  client: DataClient,
   jobId: string,
   candidates: CandidateRecord[],
   expected: number,
 ) {
   if (candidates.length >= expected && !candidates.some(isOpen)) {
-    await herdModels(client).HerdLinkJob.update({
-      id: jobId,
-      status: 'completed',
-    });
+    await completeJob(jobId);
   }
+}
+
+// Herds nobody has started are closed and abandoned links are finished, so
+// no herd is left half-linked. Links someone is still working on block it.
+export async function cancelHerdLinkJob(
+  client: DataClient,
+  jobId: string,
+  userId: string,
+  organizationId: string,
+): Promise<{ cancelled: boolean; stillLinking: number }> {
+  const linking: CandidateRecord[] = [];
+  for (const row of (await loadJobCandidates(client, jobId)).filter(isOpen)) {
+    if (
+      row.status === 'pending' &&
+      (await transition(
+        {
+          id: row.id,
+          status: 'cancelled',
+          decidedBy: userId,
+          decidedAt: new Date().toISOString(),
+        },
+        { status: { eq: 'pending' } },
+      ))
+    ) {
+      continue;
+    }
+    const current = await fresh(client, row.id);
+    if (current?.status === 'linking') linking.push(current);
+  }
+
+  let stillLinking = 0;
+  for (const candidate of linking) {
+    if (isClaimedByOther(candidate, userId)) {
+      stillLinking++;
+      continue;
+    }
+    const claim = await claimCandidate(client, candidate, userId);
+    if (claim === 'closed') continue;
+    if (claim === 'taken') {
+      stillLinking++;
+      continue;
+    }
+    try {
+      await linkCandidate(
+        client,
+        { ...candidate, assignedUserId: userId },
+        userId,
+        organizationId,
+      );
+    } catch (error) {
+      if (!(error instanceof CandidateTakenError)) throw error;
+      if (error.reason !== 'superseded') stillLinking++;
+    }
+  }
+  if (stillLinking > 0) return { cancelled: false, stillLinking };
+  const cancelled = await transition(
+    { id: jobId, status: 'cancelled' },
+    { status: { eq: 'active' } },
+    UPDATE_JOB,
+  );
+  return { cancelled, stillLinking };
 }

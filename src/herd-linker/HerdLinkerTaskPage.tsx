@@ -66,6 +66,10 @@ export default function HerdLinkerTaskPage() {
         setError('This job no longer exists.');
         return;
       }
+      if (data.status === 'cancelled') {
+        setError('This job was cancelled.');
+        return;
+      }
       const [categories, cameras] = await Promise.all([
         fetchAllPaginatedResults(client.models.Category.categoriesByProjectId, {
           projectId: project.id,
@@ -133,7 +137,7 @@ export default function HerdLinkerTaskPage() {
       closed.has(c.id) ? { ...c, status: 'decided' } : c,
     );
     if (typeof jobRow?.totalCandidates === 'number') {
-      await completeJobIfDone(client, jobId, settled, jobRow.totalCandidates);
+      await completeJobIfDone(jobId, settled, jobRow.totalCandidates);
     }
     setCandidates(settled);
     setCurrent(next);

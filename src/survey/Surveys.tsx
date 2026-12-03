@@ -26,8 +26,12 @@ import EditAnnotationSetModal from '../EditAnnotationSet.tsx';
 import FilesUploadComponent from '../FilesUploadComponent.tsx';
 import PageHeader from '../PageHeader';
 import { Schema } from '../amplify/client-schema.ts';
+import HerdLinkJobsProgress from '../herd-linker/HerdLinkProgress.tsx';
+import { isOpenJob } from '../herd-linker/herdLinkData.ts';
+import { cancelHerdLinkJob } from '../herd-linker/linkHerd.ts';
 import IndividualIdProgress from '../individual-id/IndividualIdProgress.tsx';
 import { deleteInfoTagDataForSet } from '../infoTags.ts';
+import { hasModelField } from '../modelFields.ts';
 import { touchQueue } from '../touchQueue.ts';
 import {
   requestDelete,
@@ -63,6 +67,28 @@ const PROJECT_SELECTION_SET = [
   'individualIdJobs.status',
   'imageSets.imageCount',
 ] as const;
+
+// Frontend changes can precede the master-only backend deployment.
+const projectSelectionSet = (): string[] => [
+  ...PROJECT_SELECTION_SET,
+  ...(hasModelField('Project', 'herdLinkJobs')
+    ? [
+        'herdLinkJobs.id',
+        'herdLinkJobs.status',
+        'herdLinkJobs.createdAt',
+        'herdLinkJobs.name',
+        'herdLinkJobs.annotationSetId',
+        'herdLinkJobs.categoryId',
+        'herdLinkJobs.totalCandidates',
+      ]
+    : []),
+];
+
+type HerdLinkJobRow = Parameters<typeof isOpenJob>[0];
+const openHerdLinkJobs = (project: unknown): HerdLinkJobRow[] =>
+  ((project as { herdLinkJobs?: HerdLinkJobRow[] }).herdLinkJobs ?? []).filter(
+    isOpenJob,
+  );
 
 const projectQueryKey = (id: string) =>
   ['surveys-project-details', id] as const;
@@ -240,7 +266,7 @@ export default function Surveys() {
       queryFn: async () => {
         const { data } = await client.models.Project.get(
           { id },
-          { selectionSet: PROJECT_SELECTION_SET as unknown as string[] },
+          { selectionSet: projectSelectionSet() },
         );
         return data;
       },
@@ -278,6 +304,14 @@ export default function Surveys() {
     [projects],
   );
 
+  const projectsWithHerdLinkJob = useMemo(
+    () =>
+      new Set(
+        projects.filter((p) => openHerdLinkJobs(p).length > 0).map((p) => p.id),
+      ),
+    [projects],
+  );
+
   const organizationOptions = useMemo(
     () =>
       Array.from(
@@ -300,6 +334,9 @@ export default function Surveys() {
   ) => {
     queryClient.setQueryData(projectQueryKey(projectId), updater);
   };
+
+  const refreshProject = (projectId: string) =>
+    queryClient.invalidateQueries({ queryKey: projectQueryKey(projectId) });
 
   const projectIdsKey = projects
     .map((p) => p.id)
@@ -456,6 +493,42 @@ export default function Surveys() {
     );
 
     try {
+      const herdJobs = openHerdLinkJobs(selectedProject);
+      if (herdJobs.length > 0) {
+        let busy = 0;
+        for (const job of herdJobs) {
+          if (job.status !== 'active') {
+            busy++;
+            continue;
+          }
+          const result = await cancelHerdLinkJob(
+            client,
+            job.id,
+            user.userId,
+            selectedProject!.organizationId,
+          );
+          busy += result.stillLinking;
+          if (result.cancelled) {
+            await logAdminAction(
+              client,
+              user.userId,
+              `Cancelled Herd Linker job "${job.name}" for project "${selectedProject!.name}"`,
+              selectedProject!.id,
+              selectedProject!.organizationId,
+            );
+          }
+        }
+        if (busy > 0) {
+          updateProjectInCache(selectedProject!.id, (prev) =>
+            prev ? { ...prev, status: previousStatus } : prev,
+          );
+          alert(
+            'A herd is being launched or linked right now. Try again once that has finished.',
+          );
+        }
+        return;
+      }
+
       // cancel an Individual ID job if one is in flight
       try {
         const { data: iidJobs } = await (
@@ -569,9 +642,13 @@ export default function Surveys() {
     }
     if (sortBy === 'activeJobs') {
       const hasJobA =
-        a.queues.length > 0 || projectsWithIndividualIdJob.has(a.id);
+        a.queues.length > 0 ||
+        projectsWithIndividualIdJob.has(a.id) ||
+        projectsWithHerdLinkJob.has(a.id);
       const hasJobB =
-        b.queues.length > 0 || projectsWithIndividualIdJob.has(b.id);
+        b.queues.length > 0 ||
+        projectsWithIndividualIdJob.has(b.id) ||
+        projectsWithHerdLinkJob.has(b.id);
       if (hasJobA !== hasJobB) return hasJobA ? -1 : 1;
       return (
         new Date(b.createdAt ?? '').getTime() -
@@ -845,9 +922,11 @@ export default function Surveys() {
     const hasQueueOrRegisterJob =
       project.status !== 'launching' && project.queues.length > 0;
     const hasIndividualIdJob = projectsWithIndividualIdJob.has(project.id);
+    const hasHerdLinkJob = projectsWithHerdLinkJob.has(project.id);
     // Combined signal used to lock the survey row down (disable Edit/Add/
     // Delete, hide per-set actions) exactly like any other active job.
-    const hasJobs = hasQueueOrRegisterJob || hasIndividualIdJob;
+    const hasJobs =
+      hasQueueOrRegisterJob || hasIndividualIdJob || hasHerdLinkJob;
 
     const showResumeButton =
       !uploadActive &&
@@ -998,6 +1077,37 @@ export default function Surveys() {
               </div>
             </div>
           )}
+          {project.status === 'active' && hasHerdLinkJob && (
+            <HerdLinkJobsProgress
+              projectId={project.id}
+              className={`flex flex-row items-center ${gapClass} w-full`}
+              style={{ maxWidth: '500px' }}
+              onIdle={() => refreshProject(project.id)}
+              actions={
+                <div className={`flex ${gapClass} flex-wrap justify-end`}>
+                  <Button
+                    size={compactMode ? 'sm' : undefined}
+                    className='flex items-center justify-center'
+                    variant='primary'
+                    onClick={() => navigate(`/jobs`)}
+                  >
+                    <SquareArrowOutUpRight />
+                  </Button>
+                  <Button
+                    size={compactMode ? 'sm' : undefined}
+                    className='flex items-center justify-center'
+                    variant='danger'
+                    onClick={() => {
+                      setSelectedProject(project);
+                      showModal('deleteJob');
+                    }}
+                  >
+                    <X />
+                  </Button>
+                </div>
+              }
+            />
+          )}
         </div>,
       ],
     };
@@ -1014,9 +1124,11 @@ export default function Surveys() {
     const hasQueueOrRegisterJob =
       project.status !== 'launching' && project.queues.length > 0;
     const hasIndividualIdJob = projectsWithIndividualIdJob.has(project.id);
+    const hasHerdLinkJob = projectsWithHerdLinkJob.has(project.id);
     // Combined signal used to lock the survey row down (disable Edit/Add/
     // Delete, hide per-set actions) exactly like any other active job.
-    const hasJobs = hasQueueOrRegisterJob || hasIndividualIdJob;
+    const hasJobs =
+      hasQueueOrRegisterJob || hasIndividualIdJob || hasHerdLinkJob;
 
     const showResumeButton =
       !uploadActive &&
@@ -1160,6 +1272,38 @@ export default function Surveys() {
                   </Button>
                 </div>
               </div>
+            )}
+            {project.status === 'active' && hasHerdLinkJob && (
+              <HerdLinkJobsProgress
+                projectId={project.id}
+                className={`flex flex-row items-center gap-2 ${
+                  isMobile ? 'border-t border-light pt-4' : ''
+                }`}
+                onIdle={() => refreshProject(project.id)}
+                actions={
+                  <div className='flex flex-wrap justify-end gap-2'>
+                    <Button
+                      size='sm'
+                      className='flex items-center justify-center'
+                      variant='primary'
+                      onClick={() => navigate(`/jobs`)}
+                    >
+                      <SquareArrowOutUpRight />
+                    </Button>
+                    <Button
+                      size='sm'
+                      className='flex items-center justify-center'
+                      variant='danger'
+                      onClick={() => {
+                        setSelectedProject(project);
+                        showModal('deleteJob');
+                      }}
+                    >
+                      <X />
+                    </Button>
+                  </div>
+                }
+              />
             )}
           </div>
           <div
