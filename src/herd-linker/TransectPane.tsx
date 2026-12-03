@@ -167,7 +167,7 @@ export function TransectPane({
 
   return (
     <div className='flex min-h-0 flex-1 flex-col'>
-      <div className='flex items-center justify-between bg-[#20374c] px-3 py-2'>
+      <div className='flex items-center justify-between bg-[#4E5D6C] px-3 py-2'>
         <span className='font-semibold'>{title}</span>
         {badge && (
           <span className='bg-primary/25 px-2 py-0.5 text-xs text-[#f3a36b]'>
@@ -211,14 +211,14 @@ export function TransectPane({
             'absolute top-2.5 right-2.5 z-10 flex items-center gap-1 px-2 py-1',
             locked
               ? 'bg-primary text-white'
-              : 'border border-white/25 bg-[#20374c]/85 text-[#ebebeb]',
+              : 'border border-white/25 bg-[#4E5D6C]/85 text-[#ebebeb]',
           )}
         >
           <Camera size={14} />
           {locked ? <Lock size={14} /> : <LockOpen size={14} />}
         </button>
       </div>
-      <div className='flex items-center justify-between gap-2 bg-[#20374c] px-2 py-1.5'>
+      <div className='flex items-center justify-between gap-2 bg-[#4E5D6C] px-2 py-1.5'>
         <Button
           size='sm'
           onClick={() => step(-1)}

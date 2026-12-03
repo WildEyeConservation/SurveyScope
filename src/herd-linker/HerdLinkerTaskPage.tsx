@@ -18,6 +18,7 @@ import {
   linkCandidate,
   nextOpenCandidate,
   rejectCandidate,
+  releaseCandidate,
 } from './linkHerd';
 import { TransectPane } from './TransectPane';
 
@@ -201,6 +202,13 @@ export default function HerdLinkerTaskPage() {
     setSaving(false);
   }
 
+  async function saveAndExit() {
+    if (current?.status === 'pending') {
+      await releaseCandidate(current, user.userId).catch(console.error);
+    }
+    navigate('/jobs');
+  }
+
   if (error && (!job || !candidates)) {
     return <div className='p-6'>{error}</div>;
   }
@@ -249,6 +257,14 @@ export default function HerdLinkerTaskPage() {
         <span className='ms-auto text-sm text-muted-foreground'>
           Herd animals are outlined
         </span>
+        <Button
+          size='sm'
+          className='h-[31px]'
+          disabled={saving}
+          onClick={saveAndExit}
+        >
+          Save & Exit
+        </Button>
       </div>
       <div className='flex min-h-0 flex-1 gap-2'>
         <TransectPane

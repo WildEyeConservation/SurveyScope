@@ -427,6 +427,14 @@ async function applyLink(
   }
 }
 
+// Frees a herd the user opened but did not decide; an expired claim is free.
+export function releaseCandidate(candidate: CandidateRecord, userId: string) {
+  return transition(
+    { id: candidate.id, assignedAt: new Date(0).toISOString() },
+    pendingFor(userId),
+  );
+}
+
 export async function rejectCandidate(
   client: DataClient,
   candidate: CandidateRecord,
