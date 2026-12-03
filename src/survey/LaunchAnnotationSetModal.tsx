@@ -59,7 +59,7 @@ export default function LaunchAnnotationSetModal({
   const [herdLinkerLaunchHandler, setHerdLinkerLaunchHandler] =
     useState<LaunchHandlerType>(null);
 
-  const { showModal } = useContext(GlobalContext)! as any;
+  const { showModal, client } = useContext(GlobalContext)! as any;
   // Herd Linker is limited to sysadmins while it is being tested.
   const { cognitoGroups } = useContext(UserContext)!;
   const canLinkHerds = cognitoGroups.includes('sysadmin');
@@ -142,6 +142,10 @@ export default function LaunchAnnotationSetModal({
           }
           // Launched from the browser, so no backend resets the project status.
           onOptimisticStatus?.(project.id, originalStatus);
+          // Lets open Surveys pages pick up the new job.
+          await client.mutations
+            .updateProjectMemberships({ projectId: project.id })
+            .catch(console.error);
           break;
       }
     } catch (error) {

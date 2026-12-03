@@ -17,8 +17,9 @@ import { GlobalContext, UserContext } from '../Context';
 import PageHeader from '../PageHeader';
 import { Schema } from '../amplify/client-schema';
 import { canLinkHerds } from '../crossTransect';
+import { HerdLinkProgressBar } from '../herd-linker/HerdLinkProgress';
 import { herdModels } from '../herd-linker/herdLinkData';
-import { isOpen } from '../herd-linker/linkHerd';
+import { completeJob, isOpen } from '../herd-linker/linkHerd';
 import IndividualIdProgress from '../individual-id/IndividualIdProgress';
 import { fetchAllPaginatedResults } from '../utils';
 import ProjectProgress from './ProjectProgress';
@@ -53,6 +54,7 @@ type LinkerJob = {
   name: string;
   kind: 'chainLinker' | 'herdLinker';
   remaining?: number;
+  total?: number;
 };
 
 export default function Jobs() {
@@ -289,14 +291,8 @@ export default function Jobs() {
                 remaining === 0 &&
                 candidates.length >= (job.totalCandidates ?? Infinity)
               ) {
-                const completed = await models.HerdLinkJob.update({
-                  id: job.id,
-                  status: 'completed',
-                }).then(
-                  ({ data }) => data?.status === 'completed',
-                  () => false,
-                );
-                if (completed) continue;
+                await completeJob(job.id).catch(console.error);
+                continue;
               }
               entries.push({
                 jobId: job.id,
@@ -307,6 +303,7 @@ export default function Jobs() {
                 name: job.name,
                 kind: 'herdLinker',
                 remaining,
+                total: job.totalCandidates ?? remaining,
               });
             }
           } catch (e) {
@@ -706,11 +703,10 @@ export default function Jobs() {
               >
                 <div className='grow'>
                   {job.kind === 'herdLinker' ? (
-                    <span className='text-sm text-muted-foreground'>
-                      {job.remaining === 1
-                        ? '1 herd left to check'
-                        : `${job.remaining ?? 0} herds left to check`}
-                    </span>
+                    <HerdLinkProgressBar
+                      remaining={job.remaining ?? 0}
+                      total={job.total ?? job.remaining ?? 0}
+                    />
                   ) : (
                     <IndividualIdProgress projectId={job.projectId} />
                   )}
