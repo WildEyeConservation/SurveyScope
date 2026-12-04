@@ -1,6 +1,7 @@
 import { generateClient } from 'aws-amplify/api';
 import type { DataClient } from '../../amplify/shared/data-schema.generated';
 import { canMarkOutsideBoundary, isMarkedOutside } from '../annotationBoundary';
+import { hasCustomMutation } from '../modelFields';
 import { fetchAllPaginatedResults } from '../utils';
 import {
   herdModels,
@@ -259,15 +260,31 @@ async function withLabelLock<T>(
   }
 }
 
-export function linkCandidate(
+const LINK_ON_SERVER = /* GraphQL */ `
+  mutation LinkHerdCandidate($candidateId: String!) {
+    linkHerdCandidate(candidateId: $candidateId)
+  }
+`;
+
+export async function linkCandidate(
   client: DataClient,
   candidate: CandidateRecord,
   userId: string,
   organizationId: string,
 ): Promise<void> {
-  return withLabelLock(candidate, userId, organizationId, (renew) =>
-    applyLink(client, candidate, userId, organizationId, renew),
-  );
+  if (!hasCustomMutation('linkHerdCandidate')) {
+    return withLabelLock(candidate, userId, organizationId, (renew) =>
+      applyLink(client, candidate, userId, organizationId, renew),
+    );
+  }
+  const result = (await graphqlClient.graphql({
+    query: LINK_ON_SERVER,
+    variables: { candidateId: candidate.id },
+  })) as { data: { linkHerdCandidate: string } };
+  const { status } = JSON.parse(result.data.linkHerdCandidate) as {
+    status: 'linked' | TakenReason;
+  };
+  if (status !== 'linked') throw new CandidateTakenError(status);
 }
 
 async function applyLink(

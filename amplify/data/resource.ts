@@ -1,5 +1,6 @@
 import { imageAccess } from '../storage/imageAccess/resource';
 import { infoTagWork } from '../functions/infoTagWork/resource';
+import { linkHerdCandidate } from '../functions/linkHerdCandidate/resource';
 import { workflowFiles } from '../storage/workflowFiles/resource';
 import { a, defineData } from '@aws-amplify/backend';
 import { addUserToGroup } from '../functions/add-user-to-group/resource';
@@ -1604,6 +1605,12 @@ const schema = a
       .returns(a.json())
       .authorization((allow) => [allow.authenticated()])
       .handler(a.handler.function(infoTagWork)),
+    linkHerdCandidate: a
+      .mutation()
+      .arguments({ candidateId: a.string().required() })
+      .returns(a.json())
+      .authorization((allow) => [allow.authenticated()])
+      .handler(a.handler.function(linkHerdCandidate)),
     launchHomography: a
       .mutation()
       .arguments({
