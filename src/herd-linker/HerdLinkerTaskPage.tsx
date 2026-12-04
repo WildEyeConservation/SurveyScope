@@ -1,15 +1,28 @@
 import { Button } from '@/components/ui/button';
 import { Spinner } from '@/components/ui/spinner';
 import { useQueryClient } from '@tanstack/react-query';
-import { useCallback, useContext, useEffect, useState } from 'react';
+import {
+  ChevronDown,
+  ChevronUp,
+  HelpCircle,
+  Map as MapIcon,
+} from 'lucide-react';
+import { useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import { useHotkeys } from 'react-hotkeys-hook';
 import { useNavigate, useParams } from 'react-router-dom';
 import { GlobalContext, ProjectContext, UserContext } from '../Context';
+import { ProgressBar } from '../individual-id/components/ProgressBar';
+import type { PairCompletionState } from '../individual-id/types';
+import type { Lane } from '../individual-id/utils/lanes';
+import type { ImageType } from '../schemaTypes';
 import { fetchAllPaginatedResults } from '../utils';
+import { HelpModal } from './HelpModal';
 import {
   herdModels,
   loadJobCandidates,
   type CandidateRecord,
 } from './herdLinkData';
+import { HerdMinimap, type MinimapTrack } from './HerdMinimap';
 import {
   CandidateTakenError,
   claimCandidate,
@@ -36,6 +49,10 @@ const TAKEN_MESSAGES = {
   busy: 'Someone else is saving a link right now. Try again in a moment.',
 };
 
+const MINIMAP_KEY = 'herdLinker.minimapOpen';
+const TRACK_COLORS = { earlier: '#2563eb', later: '#dc2626' };
+type Side = keyof typeof TRACK_COLORS;
+
 function formatGap(seconds: number) {
   const minutes = Math.round(seconds / 60);
   return minutes < 1 ? 'under a minute later' : `${minutes} min later`;
@@ -56,6 +73,69 @@ export default function HerdLinkerTaskPage() {
   const [cameraNames, setCameraNames] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
+  const [helpOpen, setHelpOpen] = useState(false);
+  const [collapsed, setCollapsed] = useState(false);
+  const [markersHidden, setMarkersHidden] = useState(false);
+  const [minimapOpen, setMinimapOpen] = useState(() => {
+    try {
+      return localStorage.getItem(MINIMAP_KEY) === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [paneImages, setPaneImages] = useState<
+    Partial<Record<Side, { images: ImageType[]; imageId: string }>>
+  >({});
+  const onEarlierImage = useCallback(
+    (images: ImageType[], imageId: string) =>
+      setPaneImages((p) => ({ ...p, earlier: { images, imageId } })),
+    [],
+  );
+  const onLaterImage = useCallback(
+    (images: ImageType[], imageId: string) =>
+      setPaneImages((p) => ({ ...p, later: { images, imageId } })),
+    [],
+  );
+  const tracks = useMemo<MinimapTrack[]>(
+    () =>
+      (['earlier', 'later'] as const).flatMap((side) => {
+        const pane = paneImages[side];
+        return pane
+          ? [
+              {
+                label: side === 'earlier' ? 'First sighting' : 'Later sighting',
+                color: TRACK_COLORS[side],
+                images: pane.images,
+                currentId: pane.imageId,
+              },
+            ]
+          : [];
+      }),
+    [paneImages],
+  );
+  const currentId = current?.id;
+  useEffect(() => setPaneImages({}), [currentId]);
+  const toggleMinimap = () =>
+    setMinimapOpen((open) => {
+      try {
+        localStorage.setItem(MINIMAP_KEY, open ? '0' : '1');
+      } catch {
+        // Storage may be unavailable.
+      }
+      return !open;
+    });
+
+  useHotkeys(
+    'Tab',
+    (e) => setMarkersHidden(e.type === 'keydown'),
+    { enabled: !helpOpen, keydown: true, keyup: true, preventDefault: true },
+    [],
+  );
+  useEffect(() => {
+    const reset = () => setMarkersHidden(false);
+    window.addEventListener('blur', reset);
+    return () => window.removeEventListener('blur', reset);
+  }, []);
 
   useEffect(() => {
     if (!jobId) return;
@@ -243,82 +323,172 @@ export default function HerdLinkerTaskPage() {
       : undefined;
   const time = (seconds?: number) =>
     seconds !== undefined ? new Date(seconds * 1000).toLocaleTimeString() : '';
+  const progress: PairCompletionState[] = candidates.map((c) =>
+    isOpen(c)
+      ? { status: 'incomplete', remaining: 1, total: 1 }
+      : { status: 'complete', remaining: 0, total: 1 },
+  );
+  const lanes: Lane[] = [
+    {
+      key: 'herds',
+      kind: 'camera',
+      label: job.categoryName,
+      entries: candidates.map((_, i) => i),
+      timestamps: candidates.map(() => 0),
+    },
+  ];
 
   return (
-    <div
-      className='flex h-full w-full flex-col gap-2 px-3'
-      style={{ minHeight: 0, paddingTop: 12, paddingBottom: 12 }}
-    >
-      <div className='flex items-center gap-2'>
-        <span className='font-semibold'>{job.categoryName}</span>
-        <span className='text-sm text-muted-foreground'>
-          · herd {done + 1} of {candidates.length}
-        </span>
-        <span className='ms-auto text-sm text-muted-foreground'>
-          Herd animals are outlined
-        </span>
-        <Button
-          size='sm'
-          className='h-[31px]'
-          disabled={saving}
-          onClick={saveAndExit}
+    <div className='flex h-full w-full flex-col py-4' style={{ minHeight: 0 }}>
+      <div className='flex min-h-0 flex-1 flex-col gap-2'>
+        <div className='relative flex min-h-0 w-full flex-1 flex-row gap-2'>
+          <TransectPane
+            key={`${current.id}-earlier`}
+            projectId={project.id}
+            annotationSetId={job.annotationSetId}
+            transectId={current.earlierTransectId}
+            startImageId={current.earlierImageId}
+            herdAnnotationIds={current.earlierAnnotationIds}
+            title={`First sighting ${time(times.earlier)}`}
+            categoryName={job.categoryName}
+            categoryColors={colors}
+            cameraNames={cameraNames}
+            markersHidden={markersHidden}
+            onImageChange={onEarlierImage}
+          />
+          <TransectPane
+            key={`${current.id}-later`}
+            projectId={project.id}
+            annotationSetId={job.annotationSetId}
+            transectId={current.laterTransectId}
+            startImageId={current.laterImageId}
+            herdAnnotationIds={current.laterAnnotationIds}
+            title={`Later sighting ${time(times.later)}`}
+            badge={gap}
+            categoryName={job.categoryName}
+            categoryColors={colors}
+            cameraNames={cameraNames}
+            markersHidden={markersHidden}
+            onImageChange={onLaterImage}
+          />
+          {minimapOpen && tracks.length === 2 && (
+            <div
+              className='absolute left-0 z-20'
+              style={{
+                bottom: 49,
+                width: 'max(280px, calc((100% - 8px) / 4))',
+                height: 'max(240px, 55%)',
+              }}
+            >
+              <HerdMinimap
+                tracks={tracks}
+                fitKey={current.id}
+                onClose={toggleMinimap}
+              />
+            </div>
+          )}
+        </div>
+        <div
+          className='flex flex-row items-center justify-between gap-2 px-4 py-4'
+          style={{ background: '#4E5D6C', color: '#f8f9fa', fontSize: 12 }}
         >
-          Save & Exit
-        </Button>
+          <div className='flex min-w-0 flex-row items-center gap-2'>
+            <span
+              className='flex'
+              style={{
+                borderRight: '1px solid rgba(255, 255, 255, 0.25)',
+                paddingRight: 8,
+                marginRight: 4,
+              }}
+            >
+              <Button
+                size='icon-sm'
+                variant='info'
+                onClick={() => {
+                  setMarkersHidden(false);
+                  setHelpOpen(true);
+                }}
+                title='How Herd Linker works'
+                aria-label='How Herd Linker works'
+              >
+                <HelpCircle size={16} />
+              </Button>
+            </span>
+            <Button
+              size='icon-sm'
+              variant='outline-light'
+              onClick={() => setCollapsed((c) => !c)}
+              title={collapsed ? 'Expand' : 'Collapse'}
+              aria-label={collapsed ? 'Expand' : 'Collapse'}
+            >
+              {collapsed ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+            </Button>
+            {!collapsed && (
+              <span className='text-sm font-medium'>
+                {job.categoryName} · herd {done + 1} of {candidates.length}
+              </span>
+            )}
+            <Button
+              size='icon-sm'
+              variant={minimapOpen ? 'light' : 'outline-light'}
+              onClick={toggleMinimap}
+              title={
+                minimapOpen ? 'Hide the map' : 'Show where these images are'
+              }
+              aria-label='Show where these images are'
+              aria-pressed={minimapOpen}
+            >
+              <MapIcon size={16} />
+            </Button>
+            {error && <span className='text-sm text-danger'>{error}</span>}
+          </div>
+          <div className='flex flex-row items-center gap-2'>
+            <Button
+              size='sm'
+              variant='outline-light'
+              className='h-[31px]'
+              disabled={saving || interrupted}
+              title={
+                interrupted
+                  ? 'Linking these herds was started; finish it with Link herds'
+                  : 'These are different herds'
+              }
+              onClick={() => decide(false)}
+            >
+              Not the same herd
+            </Button>
+            <Button
+              size='sm'
+              variant='success'
+              className='h-[31px]'
+              disabled={saving}
+              title='The first sighting stays the main herd'
+              onClick={() => decide(true)}
+            >
+              {saving ? <Spinner size='sm' /> : 'Link herds'}
+            </Button>
+            <Button
+              size='sm'
+              className='h-[31px]'
+              disabled={saving}
+              onClick={saveAndExit}
+            >
+              Save & Exit
+            </Button>
+          </div>
+        </div>
       </div>
-      <div className='flex min-h-0 flex-1 gap-2'>
-        <TransectPane
-          key={`${current.id}-earlier`}
-          projectId={project.id}
-          annotationSetId={job.annotationSetId}
-          transectId={current.earlierTransectId}
-          startImageId={current.earlierImageId}
-          herdAnnotationIds={current.earlierAnnotationIds}
-          title={`First sighting ${time(times.earlier)}`}
-          badge='seen first'
-          categoryName={job.categoryName}
-          categoryColors={colors}
-          cameraNames={cameraNames}
+      {!collapsed && (
+        <ProgressBar
+          states={progress}
+          lanes={lanes}
+          activeIndex={candidates.findIndex((c) => c.id === current.id)}
+          activeLane={0}
+          itemLabel='Herd'
+          describeIncomplete={() => 'not checked yet'}
         />
-        <TransectPane
-          key={`${current.id}-later`}
-          projectId={project.id}
-          annotationSetId={job.annotationSetId}
-          transectId={current.laterTransectId}
-          startImageId={current.laterImageId}
-          herdAnnotationIds={current.laterAnnotationIds}
-          title={`Later sighting ${time(times.later)}`}
-          badge={gap}
-          categoryName={job.categoryName}
-          categoryColors={colors}
-          cameraNames={cameraNames}
-        />
-      </div>
-      <div className='flex items-center gap-2'>
-        <Button
-          variant='outline-light'
-          disabled={saving || interrupted}
-          title={
-            interrupted
-              ? 'Linking these herds was started; finish it with Link herds'
-              : undefined
-          }
-          onClick={() => decide(false)}
-        >
-          Not the same herd
-        </Button>
-        {error && <span className='text-sm text-danger'>{error}</span>}
-        <span className='ms-auto text-sm text-muted-foreground'>
-          The first sighting stays the main herd
-        </span>
-        <Button
-          variant='primary'
-          disabled={saving}
-          onClick={() => decide(true)}
-        >
-          {saving ? <Spinner size='sm' /> : 'Link herds'}
-        </Button>
-      </div>
+      )}
+      <HelpModal show={helpOpen} onHide={() => setHelpOpen(false)} />
     </div>
   );
 }

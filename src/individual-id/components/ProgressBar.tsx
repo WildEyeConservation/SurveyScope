@@ -23,14 +23,16 @@ interface Props {
   /** Which lane the prev/next arrows are walking. */
   activeLane: number;
   /** Click a slot to jump to that pair, carrying the lane it was clicked in. */
-  onJump: (index: number, lane: number) => void;
+  onJump?: (index: number, lane: number) => void;
   /**
    * "Simple view" collapses each lane to just the pairs still needing
    * attention plus their nearest neighbours. The toggle lives here, on the
    * progress bar it controls; the harness owns the state and the filtering.
    */
-  simpleView: boolean;
-  onSimpleViewChange: (next: boolean) => void;
+  simpleView?: boolean;
+  onSimpleViewChange?: (next: boolean) => void;
+  itemLabel?: string;
+  describeIncomplete?: (state: PairCompletionState) => string;
 }
 
 const HEIGHT = 22;
@@ -57,7 +59,7 @@ function LaneBar({
 }: {
   states: PairCompletionState[];
   activeLocal: number;
-  onPick: (local: number) => void;
+  onPick?: (local: number) => void;
   onHover: (local: number | null) => void;
 }) {
   const wrapperRef = useRef<HTMLDivElement>(null);
@@ -169,9 +171,9 @@ function LaneBar({
         onMouseLeave={() => onHover(null)}
         onClick={(e) => {
           const i = xToIndex(e.clientX);
-          if (i !== null) onPick(i);
+          if (i !== null) onPick?.(i);
         }}
-        style={{ display: 'block', cursor: 'pointer' }}
+        style={{ display: 'block', cursor: onPick ? 'pointer' : 'default' }}
       />
     </div>
   );
@@ -193,6 +195,8 @@ export function ProgressBar({
   onJump,
   simpleView,
   onSimpleViewChange,
+  itemLabel = 'Pair',
+  describeIncomplete = (s) => `${s.remaining} of ${s.total} left`,
 }: Props) {
   const [hover, setHover] = useState<{ lane: number; local: number } | null>(
     null,
@@ -214,10 +218,8 @@ export function ProgressBar({
       const lane = lanes[hover.lane];
       const state = states[lane.entries[hover.local]];
       const status =
-        state?.status === 'incomplete'
-          ? `${state.remaining} of ${state.total} left`
-          : 'done';
-      const within = `Pair ${hover.local + 1} / ${lane.entries.length} · ${status}`;
+        state?.status === 'incomplete' ? describeIncomplete(state) : 'done';
+      const within = `${itemLabel} ${hover.local + 1} / ${lane.entries.length} · ${status}`;
       return multi ? `${lane.label} · ${within}` : within;
     }
     return (
@@ -259,23 +261,25 @@ export function ProgressBar({
       >
         <span style={{ flex: 1, opacity: 0.85 }}>{headerLeft}</span>
         <span style={{ flex: 1, textAlign: 'center', opacity: 0.75 }}>
-          click to jump
+          {onJump && 'click to jump'}
         </span>
         <div style={{ flex: 1, display: 'flex', justifyContent: 'flex-end' }}>
-          <div
-            className='flex items-center gap-2'
-            title='Simple view: show only pairs that still need attention plus their 3 nearest neighbours on each side. Turn off to see every pair.'
-            style={{ fontSize: 11 }}
-          >
-            <Switch
-              id='ii-simple-view'
-              checked={simpleView}
-              onCheckedChange={(c) => onSimpleViewChange(c === true)}
-            />
-            <Label htmlFor='ii-simple-view' className='mb-0'>
-              Simple view
-            </Label>
-          </div>
+          {onSimpleViewChange && (
+            <div
+              className='flex items-center gap-2'
+              title='Simple view: show only pairs that still need attention plus their 3 nearest neighbours on each side. Turn off to see every pair.'
+              style={{ fontSize: 11 }}
+            >
+              <Switch
+                id='ii-simple-view'
+                checked={!!simpleView}
+                onCheckedChange={(c) => onSimpleViewChange(c === true)}
+              />
+              <Label htmlFor='ii-simple-view' className='mb-0'>
+                Simple view
+              </Label>
+            </div>
+          )}
         </div>
       </div>
 
@@ -325,7 +329,11 @@ export function ProgressBar({
                 onHover={(local) =>
                   setHover(local === null ? null : { lane: laneIdx, local })
                 }
-                onPick={(local) => onJump(lane.entries[local], laneIdx)}
+                onPick={
+                  onJump
+                    ? (local) => onJump(lane.entries[local], laneIdx)
+                    : undefined
+                }
               />
             </div>
           );
