@@ -206,6 +206,7 @@ interface Props {
   previewTransform?: PixelTransform;
   /** The OTHER image of the pair, whose bounds the overlay traces. */
   otherImage?: ImageType;
+  homographyControl?: boolean;
   /**
    * When provided, renders a top-right checkbox control to toggle detection
    * location boxes (per source) drawn on this map's image. Omitted by callers
@@ -505,6 +506,7 @@ export function IndividualIdMap({
   leniencyAnchor,
   previewTransform,
   otherImage,
+  homographyControl = true,
   locationSources,
   locationRows,
   markersHidden,
@@ -1208,7 +1210,7 @@ export function IndividualIdMap({
       'top-left',
     );
     m.addControl(new RotateControl(onBearingChange), 'top-left');
-    m.addControl(new HomographyControl(), 'top-left');
+    if (homographyControl) m.addControl(new HomographyControl(), 'top-left');
 
     m.on('load', () => {
       // Homography preview: outline + grid showing where the *other*

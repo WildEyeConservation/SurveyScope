@@ -17,7 +17,7 @@ interface Props {
 }
 
 // Style maths mirrors applyMarkerStyle in IndividualIdMap — keep in sync.
-function DemoMarker({
+export function DemoMarker({
   kind,
   status = 'pending',
   active = false,
@@ -108,7 +108,7 @@ function DemoMarker({
   );
 }
 
-function Row({
+export function Row({
   demo,
   label,
   children,
@@ -128,7 +128,7 @@ function Row({
   );
 }
 
-function Section({
+export function Section({
   title,
   children,
 }: {
