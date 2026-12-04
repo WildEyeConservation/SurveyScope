@@ -1,5 +1,6 @@
 import { imageAccess } from './storage/imageAccess/resource';
 import { infoTagWork } from './functions/infoTagWork/resource';
+import { linkHerdCandidate } from './functions/linkHerdCandidate/resource';
 import { recomputeBoundaryStatus } from './functions/recomputeBoundaryStatus/resource';
 import { getRowChunk } from './functions/getRowChunk/resource';
 import { getAdminStats } from './functions/getAdminStats/resource';
@@ -104,6 +105,7 @@ const backend = defineBackend({
   generateTile,
   imageAccess,
   infoTagWork,
+  linkHerdCandidate,
   recomputeBoundaryStatus,
   getRowChunk,
   getAdminStats,
@@ -202,6 +204,39 @@ for (const model of [
 backend.infoTagWork.addEnvironment(
   'INFO_TAG_TABLES',
   JSON.stringify(infoTagTables)
+);
+const herdLinkTables: Record<string, string> = {};
+for (const model of [
+  'Project',
+  'HerdLinkCandidate',
+  'HerdLinkLock',
+  'Herd',
+  'Annotation',
+  'AnnotationSet',
+  'Category',
+] as const) {
+  const table = backend.data.resources.tables[model];
+  herdLinkTables[model] = table.tableName;
+  backend.linkHerdCandidate.resources.lambda.addToRolePolicy(
+    new iam.PolicyStatement({
+      actions:
+        model === 'Project' || model === 'AnnotationSet' || model === 'Category'
+          ? ['dynamodb:GetItem']
+          : [
+              'dynamodb:GetItem',
+              'dynamodb:BatchGetItem',
+              'dynamodb:Query',
+              'dynamodb:PutItem',
+              'dynamodb:UpdateItem',
+              'dynamodb:DeleteItem',
+            ],
+      resources: [table.tableArn, `${table.tableArn}/index/*`],
+    })
+  );
+}
+backend.linkHerdCandidate.addEnvironment(
+  'HERD_LINK_TABLES',
+  JSON.stringify(herdLinkTables)
 );
 // OUTPUTS_BUCKET_NAME comes from the storage access grant (resolved via SSM at
 // runtime); referencing the bucket here would make data depend on storage.

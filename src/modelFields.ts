@@ -8,3 +8,9 @@ export function hasModelField(model: string, field: string): boolean {
     ?.models as Introspection | undefined;
   return !!models?.[model]?.fields?.[field];
 }
+
+export function hasCustomMutation(name: string): boolean {
+  const mutations = Amplify.getConfig().API?.GraphQL?.modelIntrospection
+    ?.mutations as Record<string, unknown> | undefined;
+  return !!mutations?.[name];
+}

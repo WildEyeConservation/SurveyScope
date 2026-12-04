@@ -23,7 +23,7 @@ export function HerdLinkProgressBar({
 }) {
   return (
     <div className='flex w-full flex-col'>
-      <p className='mb-0'>{plural(remaining, 'herd')} left to check</p>
+      <p className='mb-0'>{plural(remaining, 'herd')} remaining</p>
       <Progress
         value={Math.max(0, total - remaining)}
         max={Math.max(total, 1)}
@@ -36,7 +36,6 @@ export function HerdLinkProgressBar({
 
 type JobProgress = {
   id: string;
-  name: string;
   launching: boolean;
   remaining: number;
   total: number;
@@ -72,13 +71,7 @@ export default function HerdLinkJobsProgress({
             models.HerdLinkJob.herdLinkJobsByProjectId,
             {
               projectId,
-              selectionSet: [
-                'id',
-                'name',
-                'status',
-                'totalCandidates',
-                'createdAt',
-              ],
+              selectionSet: ['id', 'status', 'totalCandidates', 'createdAt'],
             },
           )
         ).filter(isOpenJob);
@@ -88,7 +81,6 @@ export default function HerdLinkJobsProgress({
             if (job.status === 'launching') {
               return {
                 id: job.id,
-                name: job.name,
                 launching: true,
                 remaining: total,
                 total,
@@ -104,7 +96,6 @@ export default function HerdLinkJobsProgress({
             }
             return {
               id: job.id,
-              name: job.name,
               launching: false,
               remaining,
               total,
@@ -134,7 +125,6 @@ export default function HerdLinkJobsProgress({
       <div className='flex grow flex-col gap-2'>
         {jobs.map((job) => (
           <div key={job.id} className='flex flex-col'>
-            <span className='text-sm'>Herd Linker: {job.name}</span>
             {job.launching ? (
               <p className='mb-0'>Launching - please wait</p>
             ) : (
