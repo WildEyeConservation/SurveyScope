@@ -55,6 +55,7 @@ export default function EditLocationsModal({ show, preset, surveyId }: Props) {
     { id: string; name: string }[]
   >([]);
   const [labelsFailed, setLabelsFailed] = useState(false);
+  const [loadFailed, setLoadFailed] = useState(false);
   const refreshIdRef = useRef(0);
   const currentLocation = useRef<{
     locationId: string;
@@ -88,102 +89,141 @@ export default function EditLocationsModal({ show, preset, surveyId }: Props) {
 
   const refreshLocations = useCallback(async () => {
     const refreshId = ++refreshIdRef.current;
-    setLoading(true);
-    setLoadedCount(0);
-    setLabelsFailed(false);
-    // @ts-ignore: fetchAllPaginatedResults generic inference too complex here
-    const baseLocs = (await (fetchAllPaginatedResults as any)(
-      // @ts-ignore: complex union types from generated client
-      (client as any).models.TestPresetLocation.locationsByTestPresetId,
-      {
-        testPresetId: preset.id,
-        selectionSet: [
-          'testPresetId',
-          'locationId',
-          'annotationSetId',
-        ] as const,
-        limit: 10000,
-      } as any,
-    )) as any[];
-    const setIds = [
-      ...new Set(baseLocs.map((l) => l.annotationSetId as string)),
-    ];
-    const categoriesLoad = Promise.all(
-      setIds.map((annotationSetId) =>
-        fetchAllPaginatedResults(
-          // @ts-ignore: complex union types from generated client
-          (client as any).models.Category.categoriesByAnnotationSetId,
-          {
-            annotationSetId,
-            selectionSet: ['id', 'name'] as const,
-          },
-        ).then(
-          (cats) => cats as any[],
-          () => null,
-        ),
-      ),
-    ).then((perSet) => {
-      const categories = perSet
-        .flatMap((cats) => cats ?? [])
-        .map((c) => ({ id: c.id as string, name: c.name as string }));
-      const complete = perSet.every((cats) => cats !== null);
-      if (refreshId === refreshIdRef.current) {
-        setPoolCategories(categories);
-        setLabelsFailed(!complete);
-      }
-      return { categories, complete };
-    });
-
-    // If no filters, keep as-is
-    if (!selectedLabel && (maxAnnotations === '' || maxAnnotations == null)) {
-      locationsRef.current = baseLocs;
-      setLocations(baseLocs);
+    const stale = () => refreshId !== refreshIdRef.current;
+    const filtering =
+      !!selectedLabel || (maxAnnotations !== '' && maxAnnotations != null);
+    const publish = (locs: typeof locations) => {
+      if (stale()) return;
+      locationsRef.current = locs;
+      setLocations(locs);
       locationIndexRef.current = 0;
       setIndex(0);
       setLoading(false);
-      return;
-    }
+    };
+    setLoading(true);
+    setLoadFailed(false);
+    setLoadedCount(0);
+    setLabelsFailed(false);
+    try {
+      // @ts-ignore: fetchAllPaginatedResults generic inference too complex here
+      const baseLocs = (await (fetchAllPaginatedResults as any)(
+        // @ts-ignore: complex union types from generated client
+        (client as any).models.TestPresetLocation.locationsByTestPresetId,
+        {
+          testPresetId: preset.id,
+          selectionSet: [
+            'testPresetId',
+            'locationId',
+            'annotationSetId',
+            ...(filtering
+              ? [
+                  'location.imageId',
+                  'location.width',
+                  'location.height',
+                  'location.x',
+                  'location.y',
+                ]
+              : []),
+          ],
+          limit: 10000,
+        } as any,
+      )) as any[];
+      const poolLocs = baseLocs.map((l) => ({
+        testPresetId: l.testPresetId as string,
+        locationId: l.locationId as string,
+        annotationSetId: l.annotationSetId as string,
+      }));
+      const setIds = [
+        ...new Set(baseLocs.map((l) => l.annotationSetId as string)),
+      ];
+      const categoriesLoad = Promise.all(
+        setIds.map((annotationSetId) =>
+          fetchAllPaginatedResults(
+            // @ts-ignore: complex union types from generated client
+            (client as any).models.Category.categoriesByAnnotationSetId,
+            {
+              annotationSetId,
+              selectionSet: ['id', 'name'] as const,
+            },
+          ).then(
+            (cats) => cats as any[],
+            () => null,
+          ),
+        ),
+      ).then((perSet) => {
+        const categories = perSet
+          .flatMap((cats) => cats ?? [])
+          .map((c) => ({ id: c.id as string, name: c.name as string }));
+        const complete = perSet.every((cats) => cats !== null);
+        if (!stale()) {
+          setPoolCategories(categories);
+          setLabelsFailed(!complete);
+        }
+        return { categories, complete };
+      });
 
-    let selectedCategoryIds: string[] = [];
-    if (selectedLabel) {
-      const { categories, complete } = await categoriesLoad;
-      if (!complete) {
-        locationsRef.current = [];
-        setLocations([]);
-        setLoading(false);
+      if (!filtering) {
+        publish(poolLocs);
         return;
       }
-      selectedCategoryIds = categories
-        .filter((c) => c.name === selectedLabel)
-        .map((c) => c.id);
-    }
 
-    // Apply filters similar to AddLocationsModal
-    const filtered: {
-      testPresetId: string;
-      locationId: string;
-      annotationSetId: string;
-    }[] = [];
-    const seenIds = new Set<string>();
-    for (const loc of baseLocs) {
-      try {
-        // @ts-ignore selectionSet typing is complex in client
-        const { data: location } = await (client as any).models.Location.get({
-          id: loc.locationId,
-          selectionSet: ['imageId', 'width', 'height', 'x', 'y'] as const,
-        } as any);
-        if (!location || location.width == null || location.height == null)
-          continue;
-        // @ts-ignore: fetchAllPaginatedResults generic inference too complex here
-        const anns = (await (fetchAllPaginatedResults as any)(
-          // @ts-ignore complex union types from generated client
-          (client as any).models.Annotation.annotationsByImageIdAndSetId,
-          {
-            imageId: location.imageId,
-            setId: { eq: loc.annotationSetId },
-            selectionSet: ['x', 'y', 'categoryId'] as const,
-          } as any,
-        )) as any[];
+      let selectedCategoryIds: string[] = [];
+      if (selectedLabel) {
+        const { categories, complete } = await categoriesLoad;
+        if (!complete) {
+          publish([]);
+          return;
+        }
+        selectedCategoryIds = categories
+          .filter((c) => c.name === selectedLabel)
+          .map((c) => c.id);
+      }
+
+      // One annotation fetch per image; workers stop once the refresh is stale.
+      const imageKey = (loc: any) =>
+        `${loc.location.imageId}:${loc.annotationSetId}`;
+      const valid = baseLocs.map(
+        (loc) =>
+          !!loc.location?.imageId &&
+          loc.location.width != null &&
+          loc.location.height != null,
+      );
+      const jobs = new Map<string, { imageId: string; setId: string }>();
+      baseLocs.forEach((loc, i) => {
+        if (valid[i])
+          jobs.set(imageKey(loc), {
+            imageId: loc.location.imageId,
+            setId: loc.annotationSetId,
+          });
+      });
+      const queue = [...jobs];
+      const annotations = new Map<string, any[] | null>();
+      await Promise.all(
+        Array.from({ length: 10 }, async () => {
+          for (let job = queue.shift(); job && !stale(); job = queue.shift()) {
+            const [key, { imageId, setId }] = job;
+            const anns = await (fetchAllPaginatedResults as any)(
+              // @ts-ignore complex union types from generated client
+              (client as any).models.Annotation.annotationsByImageIdAndSetId,
+              {
+                imageId,
+                setId: { eq: setId },
+                selectionSet: ['x', 'y', 'categoryId'] as const,
+              } as any,
+            ).catch(() => null);
+            annotations.set(key, anns);
+            if (!stale()) setLoadedCount((c) => c + 1);
+          }
+        }),
+      );
+      if (stale()) return;
+
+      const limit = maxAnnotations === '' ? null : Number(maxAnnotations);
+      const filtered = poolLocs.filter((_, i) => {
+        if (!valid[i]) return false;
+        const { location } = baseLocs[i];
+        const anns = annotations.get(imageKey(baseLocs[i]));
+        if (!anns) return false;
         const minX = location.x - location.width / 2;
         const minY = location.y - location.height / 2;
         const maxX = location.x + location.width / 2;
@@ -194,39 +234,34 @@ export default function EditLocationsModal({ show, preset, surveyId }: Props) {
         if (
           selectedLabel &&
           !inside.some((a: any) => selectedCategoryIds.includes(a.categoryId))
-        ) {
-          setLoadedCount((c) => c + 1);
-          continue;
-        }
-        const limit = maxAnnotations === '' ? null : Number(maxAnnotations);
-        if (limit != null && inside.length > limit) {
-          setLoadedCount((c) => c + 1);
-          continue;
-        }
-        filtered.push(loc);
-        if (!seenIds.has(loc.locationId)) {
-          seenIds.add(loc.locationId);
-          setLoadedCount(seenIds.size);
-        }
-      } catch {
-        // ignore errors per item
-      }
+        )
+          return false;
+        return limit == null || inside.length <= limit;
+      });
+      publish(filtered);
+    } catch (error) {
+      console.error('Failed to load preset locations', error);
+      if (stale()) return;
+      publish([]);
+      setLoadFailed(true);
     }
-
-    locationsRef.current = filtered;
-    setLocations(filtered);
-    locationIndexRef.current = 0;
-    setIndex(0);
-    setLoading(false);
   }, [client, preset.id, selectedLabel, maxAnnotations]);
 
   useEffect(() => {
     if (show) refreshLocations();
     else {
+      refreshIdRef.current++;
       setLocations([]);
       setIndex(0);
     }
   }, [show, preset.id, refreshLocations]);
+
+  useEffect(
+    () => () => {
+      refreshIdRef.current++;
+    },
+    [],
+  );
 
   useEffect(() => {
     if (show) {
@@ -428,15 +463,17 @@ export default function EditLocationsModal({ show, preset, surveyId }: Props) {
                 {loading ? (
                   <p className='mt-4 flex items-center gap-2 p-2'>
                     <Spinner animation='border' size='sm' /> {loadedCount}{' '}
-                    locations checked
+                    images checked
                   </p>
                 ) : locations.length === 0 ? (
                   <p className='mt-4 p-2 text-muted-foreground'>
-                    {labelsFailed && selectedLabel
-                      ? 'Labels could not be loaded. Close and reopen to try again.'
-                      : filtered
-                        ? 'No locations match these filters.'
-                        : 'No locations in this preset.'}
+                    {loadFailed
+                      ? 'Locations could not be loaded. Close and reopen to try again.'
+                      : labelsFailed && selectedLabel
+                        ? 'Labels could not be loaded. Close and reopen to try again.'
+                        : filtered
+                          ? 'No locations match these filters.'
+                          : 'No locations in this preset.'}
                   </p>
                 ) : (
                   <>
