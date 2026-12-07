@@ -5,12 +5,18 @@ import { generateClient } from 'aws-amplify/data';
 import type { GraphQLResult } from '@aws-amplify/api-graphql';
 import { finishShadowWorkflowRun } from '../workflowStats/runWriter';
 
+// Matches reconcileIndividualId's launch deadline.
+const LAUNCH_DEADLINE_MS = 90 * 60 * 1000;
+
 const getJobQuery = /* GraphQL */ `
   query GetIndividualIdJob($id: ID!) {
     getIndividualIdJob(id: $id) {
       id
       projectId
       status
+      hidden
+      pendingImageUpdates
+      createdAt
       group
     }
   }
@@ -108,6 +114,9 @@ export const handler: CancelIndividualIdJobHandler = async (event) => {
       id: string;
       projectId: string;
       status: string | null;
+      hidden?: boolean | null;
+      pendingImageUpdates?: number | null;
+      createdAt: string;
     } | null;
   }>(getJobQuery, { id: jobId });
   const job = jobData.getIndividualIdJob;
@@ -143,6 +152,15 @@ export const handler: CancelIndividualIdJobHandler = async (event) => {
 
   if (job.status !== 'active' && job.status !== 'launching') {
     return JSON.stringify({ success: true, alreadyFinished: true });
+  }
+  // A replacement launch could read transects this job is still assigning.
+  if (
+    job.hidden &&
+    job.status === 'launching' &&
+    (job.pendingImageUpdates ?? 0) > 0 &&
+    Date.now() - Date.parse(job.createdAt) < LAUNCH_DEADLINE_MS
+  ) {
+    throw new Error('This ChainLinker job is still assigning images. Try again in a few minutes.');
   }
 
   try {

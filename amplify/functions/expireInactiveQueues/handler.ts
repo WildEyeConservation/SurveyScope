@@ -73,6 +73,7 @@ const listQueuesQuery = /* GraphQL */ `
         lastAccessedAt
         inactivityWarnedAt
         cancelAfter
+        hidden
       }
       nextToken
     }
@@ -144,6 +145,7 @@ type QueueRow = {
   lastAccessedAt: string | null;
   inactivityWarnedAt: string | null;
   cancelAfter: string | null;
+  hidden?: boolean | null;
 };
 
 type ProjectRow = { id: string; name: string; organizationId: string };
@@ -441,7 +443,8 @@ export const handler: Handler = async () => {
   const now = Date.now();
   const summary = { queues: 0, warned: 0, resumed: 0, cancelled: 0, failed: 0 };
   try {
-    const queues = (await listQueues()).filter((q) => q.url);
+    // Org admins, who get these emails, can't see hidden queues.
+    const queues = (await listQueues()).filter((q) => q.url && !q.hidden);
     summary.queues = queues.length;
     const toWarn = new Map<string, { queue: QueueRow; project: ProjectRow }[]>();
 

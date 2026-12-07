@@ -7,11 +7,13 @@ import { plural } from '../survey/launchLabel';
 
 type ProjectProgressProps = {
   projectId: string;
+  queueId?: string;
   onScanningChange?: (isScanning: boolean) => void;
 };
 
 export default function ProjectProgress({
   projectId,
+  queueId,
   onScanningChange,
 }: ProjectProgressProps) {
   const { client } = useContext(GlobalContext)!;
@@ -44,6 +46,7 @@ export default function ProjectProgress({
           { id: projectId },
           {
             selectionSet: [
+              'queues.id',
               'queues.url',
               'queues.tag',
               'queues.batchSize',
@@ -57,12 +60,16 @@ export default function ProjectProgress({
         )
       ).data;
 
-      if (cancelled || !projectData?.queues?.length) {
+      const q = queueId
+        ? projectData?.queues?.find(
+            (queue: { id: string }) => queue.id === queueId,
+          )
+        : projectData?.queues?.[0];
+      if (cancelled || !q) {
         setIsLoading(false);
         return;
       }
 
-      const q = projectData.queues[0];
       const url = q.url || '';
       const batchSize = q.batchSize || 0;
       const launchedCount = q.launchedCount ?? null;
@@ -110,7 +117,7 @@ export default function ProjectProgress({
       cancelled = true;
       clearInterval(interval);
     };
-  }, [projectId, client]);
+  }, [projectId, queueId, client]);
 
   const isScanning =
     jobsRemaining === 0 &&

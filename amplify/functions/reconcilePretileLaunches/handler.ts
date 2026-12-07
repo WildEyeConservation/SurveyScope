@@ -74,6 +74,28 @@ const updateProjectMutation = /* GraphQL */ `
   }
 `;
 
+const listQueuesQuery = /* GraphQL */ `
+  query ListQueues($nextToken: String) {
+    listQueues(limit: 1000, nextToken: $nextToken) {
+      items {
+        id
+        projectId
+        pretileManifestS3Key
+      }
+      nextToken
+    }
+  }
+`;
+
+const updateQueueMutation = /* GraphQL */ `
+  mutation UpdateQueue($input: UpdateQueueInput!) {
+    updateQueue(input: $input) {
+      id
+      group
+    }
+  }
+`;
+
 const updateProjectMembershipsMutation = /* GraphQL */ `
   mutation UpdateProjectMemberships($projectId: String!) {
     updateProjectMemberships(projectId: $projectId)
@@ -85,6 +107,12 @@ const updateProjectMembershipsMutation = /* GraphQL */ `
 type ProjectRow = {
   id: string;
   status: string | null;
+  pretileManifestS3Key: string | null;
+};
+
+type QueueRow = {
+  id: string;
+  projectId: string;
   pretileManifestS3Key: string | null;
 };
 
@@ -132,6 +160,91 @@ async function listInflightProjects(): Promise<ProjectRow[]> {
     nextToken = data.listProjects.nextToken ?? null;
   } while (nextToken);
   return all.filter((p) => !!p.pretileManifestS3Key);
+}
+
+type ListQueuesResult = {
+  listQueues: { items: QueueRow[]; nextToken?: string | null };
+};
+
+// Hidden queues keep their own manifest so the survey status is untouched.
+async function listWarmingQueues(): Promise<QueueRow[]> {
+  const all: QueueRow[] = [];
+  let nextToken: string | null = null;
+  do {
+    const data: ListQueuesResult = await executeGraphql<ListQueuesResult>(
+      listQueuesQuery,
+      { nextToken }
+    );
+    all.push(...data.listQueues.items);
+    nextToken = data.listQueues.nextToken ?? null;
+  } while (nextToken);
+  return all.filter((q) => !!q.pretileManifestS3Key);
+}
+
+async function reconcileQueue(queue: QueueRow) {
+  const manifestKey = queue.pretileManifestS3Key!;
+  const manifest = await loadManifest(manifestKey);
+  if (manifest) {
+    const summary = await inspectImageStatus(
+      queue.projectId,
+      manifest.imageIds,
+      manifest.createdAt
+    );
+    if (!summary.done) {
+      return {
+        queue: queue.id,
+        action: 'still-waiting',
+        done: summary.doneCount,
+        total: summary.total,
+      };
+    }
+  }
+  await executeGraphql(updateQueueMutation, {
+    input: { id: queue.id, pretileManifestS3Key: null },
+  });
+  try {
+    await executeGraphql(updateProjectMembershipsMutation, {
+      projectId: queue.projectId,
+    });
+  } catch (err) {
+    console.warn('updateProjectMemberships failed', err);
+  }
+  if (manifest) {
+    try {
+      await s3.send(
+        new DeleteObjectCommand({
+          Bucket: env.OUTPUTS_BUCKET_NAME,
+          Key: manifestKey,
+        })
+      );
+    } catch (err) {
+      console.warn('manifest delete failed', err);
+    }
+  }
+  return {
+    queue: queue.id,
+    action: manifest ? 'completed' : 'manifest-missing',
+  };
+}
+
+async function reconcileHiddenQueues() {
+  try {
+    const queueLimit = pLimit(5);
+    const queues = await listWarmingQueues();
+    return await Promise.all(
+      queues.map((queue) =>
+        queueLimit(() =>
+          reconcileQueue(queue).catch((err) => {
+            console.warn('queue reconcile failed', { queueId: queue.id, err });
+            return { queue: queue.id, action: 'failed' };
+          })
+        )
+      )
+    );
+  } catch (err) {
+    console.warn('hidden queue pass failed', err);
+    return [];
+  }
 }
 
 async function loadManifest(key: string): Promise<PretileManifest | null> {
@@ -253,6 +366,56 @@ async function completeLaunch(project: ProjectRow, manifestKey: string) {
 
 // ── Handler ──
 
+async function reconcileProject(project: ProjectRow) {
+  if (!project.pretileManifestS3Key) {
+    return { project: project.id, action: 'no-key' };
+  }
+  const manifest = await loadManifest(project.pretileManifestS3Key);
+  if (!manifest) {
+    console.warn('manifest missing, clearing pointer', {
+      projectId: project.id,
+      key: project.pretileManifestS3Key,
+    });
+    await executeGraphql(updateProjectMutation, {
+      input: {
+        id: project.id,
+        status: 'active',
+        pretileManifestS3Key: null,
+      },
+    });
+    return { project: project.id, action: 'manifest-missing' };
+  }
+
+  const summary = await inspectImageStatus(
+    project.id,
+    manifest.imageIds,
+    manifest.createdAt
+  );
+  if (summary.done) {
+    await completeLaunch(project, project.pretileManifestS3Key);
+    return {
+      project: project.id,
+      action: 'completed',
+      imageCount: manifest.imageIds.length,
+    };
+  }
+
+  return {
+    project: project.id,
+    action: 'still-waiting',
+    launchId: manifest.launchId,
+    manifestCreatedAt: manifest.createdAt,
+    imageCount: manifest.imageIds.length,
+    progress: {
+      done: summary.doneCount,
+      missing: summary.missingCount,
+      noTiledAt: summary.noTiledAtCount,
+      stale: summary.staleTiledAtCount,
+    },
+    untiledSample: summary.sample,
+  };
+}
+
 export const handler: Handler = async () => {
   const startedAt = Date.now();
   const projects = await listInflightProjects();
@@ -263,66 +426,30 @@ export const handler: Handler = async () => {
     })
   );
 
+  const queuePass = reconcileHiddenQueues();
+
   const projectLimit = pLimit(5);
   const results = await Promise.all(
     projects.map((project) =>
-      projectLimit(async () => {
-        if (!project.pretileManifestS3Key) {
-          return { project: project.id, action: 'no-key' };
-        }
-        const manifest = await loadManifest(project.pretileManifestS3Key);
-        if (!manifest) {
-          console.warn('manifest missing, clearing pointer', {
+      projectLimit(() =>
+        reconcileProject(project).catch((err) => {
+          console.warn('project reconcile failed', {
             projectId: project.id,
-            key: project.pretileManifestS3Key,
+            err,
           });
-          await executeGraphql(updateProjectMutation, {
-            input: {
-              id: project.id,
-              status: 'active',
-              pretileManifestS3Key: null,
-            },
-          });
-          return { project: project.id, action: 'manifest-missing' };
-        }
-
-        const summary = await inspectImageStatus(
-          project.id,
-          manifest.imageIds,
-          manifest.createdAt
-        );
-        if (summary.done) {
-          await completeLaunch(project, project.pretileManifestS3Key);
-          return {
-            project: project.id,
-            action: 'completed',
-            imageCount: manifest.imageIds.length,
-          };
-        }
-
-        return {
-          project: project.id,
-          action: 'still-waiting',
-          launchId: manifest.launchId,
-          manifestCreatedAt: manifest.createdAt,
-          imageCount: manifest.imageIds.length,
-          progress: {
-            done: summary.doneCount,
-            missing: summary.missingCount,
-            noTiledAt: summary.noTiledAtCount,
-            stale: summary.staleTiledAtCount,
-          },
-          untiledSample: summary.sample,
-        };
-      })
+          return { project: project.id, action: 'failed' };
+        })
+      )
     )
   );
+  const queueResults = await queuePass;
 
   console.log(
     JSON.stringify({
       msg: 'reconcile_done',
       elapsedMs: Date.now() - startedAt,
       summary: results,
+      queues: queueResults,
     })
   );
 };

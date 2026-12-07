@@ -21,6 +21,7 @@ import { HerdLinkProgressBar } from '../herd-linker/HerdLinkProgress';
 import { herdModels } from '../herd-linker/herdLinkData';
 import { completeJob, isOpen } from '../herd-linker/linkHerd';
 import IndividualIdProgress from '../individual-id/IndividualIdProgress';
+import { hasModelField } from '../modelFields';
 import { fetchAllPaginatedResults } from '../utils';
 import ProjectProgress from './ProjectProgress';
 
@@ -53,6 +54,7 @@ type LinkerJob = {
   organizationName: string;
   name: string;
   kind: 'chainLinker' | 'herdLinker';
+  hidden: boolean;
   remaining?: number;
   total?: number;
 };
@@ -60,9 +62,10 @@ type LinkerJob = {
 export default function Jobs() {
   const {
     myMembershipHook: userProjectMembershipHook,
-    myOrganizationHook,
     getSqsClient,
+    cognitoGroups,
   } = useContext(UserContext)!;
+  const isSysadmin = cognitoGroups.includes('sysadmin');
   const { client } = useContext(GlobalContext)!;
   const navigate = useNavigate();
 
@@ -170,6 +173,8 @@ export default function Jobs() {
     let cancelled = false; // cancellation flag
     let validProjects: Project[] = [];
     let activeProjects: Project[] = [];
+    const canShow = (project: { status?: string | null }, hidden: boolean) =>
+      hidden ? isSysadmin : project.status !== 'launching';
 
     async function loadProjects(showSpinner: boolean) {
       const memberships = userProjectMembershipHook.data;
@@ -199,34 +204,20 @@ export default function Jobs() {
 
       if (cancelled) return; // stop if unmounted
 
-      // Projects still `launching` are excluded — the project only leaves
-      // `launching` once tiling + the transect-update fanout finish, which is
-      // exactly when its jobs become claimable.
+      // Team jobs wait for survey preparation to finish.
       activeProjects = projectResults
         .map((result) => (result as { data: Project | null }).data)
         .filter(
           (project): project is Project =>
-            project !== null && project.status !== 'launching',
+            project !== null && (project.status !== 'launching' || isSysadmin),
         );
 
-      // Hidden jobs are for admins only: organisation admins, plus admins of
-      // the job's own survey.
-      validProjects = activeProjects.map((project) => {
-        const canSeeHidden =
-          !!myOrganizationHook.data?.find(
-            (membership) =>
-              membership.organizationId === project.organization.id,
-          )?.isAdmin ||
-          !!memberships.find(
-            (membership) => membership.projectId === project.id,
-          )?.isAdmin;
-        return {
-          ...project,
-          queues: project.queues.filter(
-            (queue) => canSeeHidden || !queue.hidden,
-          ),
-        };
-      });
+      validProjects = activeProjects.map((project) => ({
+        ...project,
+        queues: project.queues.filter((queue) =>
+          canShow(project, !!queue.hidden),
+        ),
+      }));
 
       setDisplayProjects(validProjects);
       hasLoadedRef.current = true;
@@ -245,10 +236,19 @@ export default function Jobs() {
               client.models as any
             ).IndividualIdJob.individualIdJobsByProjectId(
               { projectId: project.id },
-              { selectionSet: ['id', 'name', 'status'] },
+              {
+                selectionSet: [
+                  'id',
+                  'name',
+                  'status',
+                  ...(hasModelField('IndividualIdJob', 'hidden')
+                    ? ['hidden']
+                    : []),
+                ],
+              },
             );
             for (const job of data || []) {
-              if (job.status === 'active') {
+              if (job.status === 'active' && canShow(project, !!job.hidden)) {
                 entries.push({
                   jobId: job.id,
                   projectId: project.id,
@@ -257,6 +257,7 @@ export default function Jobs() {
                   organizationName: project.organization.name,
                   name: job.name,
                   kind: 'chainLinker',
+                  hidden: !!job.hidden,
                 });
               }
             }
@@ -278,10 +279,21 @@ export default function Jobs() {
           try {
             const { data } = await models.HerdLinkJob.herdLinkJobsByProjectId(
               { projectId: project.id },
-              { selectionSet: ['id', 'name', 'status', 'totalCandidates'] },
+              {
+                selectionSet: [
+                  'id',
+                  'name',
+                  'status',
+                  'totalCandidates',
+                  ...(hasModelField('HerdLinkJob', 'hidden') ? ['hidden'] : []),
+                ],
+              },
             );
-            for (const job of data || []) {
+            for (const job of (data || []) as Array<
+              (typeof data)[number] & { hidden?: boolean | null }
+            >) {
               if (job.status !== 'active') continue;
+              if (!canShow(project, !!job.hidden)) continue;
               const candidates = await fetchAllPaginatedResults(
                 models.HerdLinkCandidate.herdLinkCandidatesByJobId,
                 { jobId: job.id, selectionSet: ['status'] },
@@ -302,6 +314,7 @@ export default function Jobs() {
                 organizationName: project.organization.name,
                 name: job.name,
                 kind: 'herdLinker',
+                hidden: !!job.hidden,
                 remaining,
                 total: job.totalCandidates ?? remaining,
               });
@@ -389,7 +402,7 @@ export default function Jobs() {
       clearInterval(projectsInterval);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, [userProjectMembershipHook.data, myOrganizationHook.data]);
+  }, [userProjectMembershipHook.data, isSysadmin]);
 
   const organizationOptions = Array.from(
     new Map(
@@ -541,6 +554,9 @@ export default function Jobs() {
           const rowGapClass = compactMode ? 'gap-1' : 'gap-4';
           const badgeFontSize = compactMode ? '11px' : '14px';
           const typeFontSize = compactMode ? '12px' : '14px';
+          const preparing = !!(
+            queue as { pretileManifestS3Key?: string | null }
+          ).pretileManifestS3Key;
 
           return {
             id: queue.id,
@@ -590,13 +606,12 @@ export default function Jobs() {
                             : queue.name}
                     </p>
                   </div>
-                  {/* Only admins receive hidden queues, so this is admin-only. */}
                   {queue.hidden && (
                     <Badge
                       variant='secondary'
                       style={{ fontSize: badgeFontSize }}
                     >
-                      Hidden
+                      Admin only
                     </Badge>
                   )}
                 </div>
@@ -604,18 +619,26 @@ export default function Jobs() {
                   className={`flex flex-row ${gapClass} items-center`}
                   style={{ maxWidth: '600px', width: '100%' }}
                 >
-                  <ProjectProgress
-                    projectId={project.id}
-                    onScanningChange={(isScanning) => {
-                      setScanningProjects((prev) => {
-                        const next = new Set(prev);
-                        isScanning
-                          ? next.add(project.id)
-                          : next.delete(project.id);
-                        return next;
-                      });
-                    }}
-                  />
+                  {preparing ? (
+                    <div className='flex grow items-center gap-2'>
+                      <Spinner animation='border' size='sm' />
+                      <span>Preparing images...</span>
+                    </div>
+                  ) : (
+                    <ProjectProgress
+                      projectId={project.id}
+                      queueId={queue.id}
+                      onScanningChange={(isScanning) => {
+                        setScanningProjects((prev) => {
+                          const next = new Set(prev);
+                          isScanning
+                            ? next.add(queue.id)
+                            : next.delete(queue.id);
+                          return next;
+                        });
+                      }}
+                    />
+                  )}
                   <Button
                     size={compactMode ? 'sm' : undefined}
                     className='ms-1'
@@ -624,7 +647,8 @@ export default function Jobs() {
                       takingJob ||
                       deletingJob ||
                       numJobsRemaining === 0 ||
-                      scanningProjects.has(project.id)
+                      preparing ||
+                      scanningProjects.has(queue.id)
                     }
                     onClick={() =>
                       handleTakeJob({
@@ -696,6 +720,14 @@ export default function Jobs() {
                     {job.kind === 'herdLinker' ? 'Herd Linker' : 'ChainLinker'}
                   </p>
                 </div>
+                {job.hidden && (
+                  <Badge
+                    variant='secondary'
+                    style={{ fontSize: compactMode ? '11px' : '14px' }}
+                  >
+                    Admin only
+                  </Badge>
+                )}
               </div>
               <div
                 className={`flex flex-row ${gapClass} items-center`}
@@ -708,7 +740,10 @@ export default function Jobs() {
                       total={job.total ?? job.remaining ?? 0}
                     />
                   ) : (
-                    <IndividualIdProgress projectId={job.projectId} />
+                    <IndividualIdProgress
+                      projectId={job.projectId}
+                      jobId={job.jobId}
+                    />
                   )}
                 </div>
                 <Button

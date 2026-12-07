@@ -27,6 +27,7 @@ import {
   createShadowWorkflowRun,
   workflowLaunchUserId,
 } from '../workflowStats/runWriter';
+import { findVisibleQueue } from '../shared/findVisibleQueue';
 // Inline minimal mutations – return key fields + `group` to avoid nested-resolver
 // auth failures while still enabling subscription delivery via groupDefinedIn('group').
 const getProjectOrganizationId = /* GraphQL */ `
@@ -152,14 +153,6 @@ const locationsBySetIdAndConfidence = /* GraphQL */ `
         id
       }
       nextToken
-    }
-  }
-`;
-
-const queuesByProjectIdQuery = /* GraphQL */ `
-  query QueuesByProjectId($projectId: ID!, $limit: Int) {
-    queuesByProjectId(projectId: $projectId, limit: $limit) {
-      items { id }
     }
   }
 `;
@@ -1236,7 +1229,8 @@ async function createQueue(
       name: queueOptions.name,
       projectId: payload.projectId,
       batchSize: payload.batchSize,
-      hidden: queueOptions.hidden,
+      // Hidden queues skip the one-job guard, so only admin launchers make them.
+      hidden: false,
       zoom: payload.zoom ?? undefined,
       tag: payload.taskTag,
       approximateSize: 1,
@@ -1264,20 +1258,10 @@ async function createQueue(
   };
 }
 
-// Check if any queue already exists for this project.
 async function findExistingQueue(
   projectId: string
 ): Promise<{ id: string } | null> {
-  const data = await executeGraphql<{
-    queuesByProjectId?: {
-      items: Array<{ id: string }>;
-    };
-  }>(queuesByProjectIdQuery, {
-    projectId,
-    limit: 1,
-  });
-  const first = data.queuesByProjectId?.items?.[0];
-  return first ? { id: first.id } : null;
+  return findVisibleQueue(projectId, executeGraphql);
 }
 
 // writeLocationManifest removed - now handled by client or tiling task monitor

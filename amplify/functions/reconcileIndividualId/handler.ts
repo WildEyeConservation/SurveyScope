@@ -10,6 +10,7 @@ import {
 } from '@aws-sdk/client-s3';
 import pLimit from 'p-limit';
 import { loadImageTileStates } from '../shared/loadImageTileStates';
+import { activateLaunchingJob } from '../shared/individualIdJobStatus';
 
 // Safety net only: if a per-image decrement is permanently lost (SQS message
 // dropped after the image write but before the counter update), the fanout
@@ -66,6 +67,7 @@ const listIndividualIdJobsQuery = /* GraphQL */ `
         status
         pendingImageUpdates
         pretileManifestS3Key
+        hidden
         createdAt
       }
       nextToken
@@ -76,12 +78,6 @@ const listIndividualIdJobsQuery = /* GraphQL */ `
 const updateProjectMutation = /* GraphQL */ `
   mutation UpdateProject($input: UpdateProjectInput!) {
     updateProject(input: $input) { id group }
-  }
-`;
-
-const updateIndividualIdJobMutation = /* GraphQL */ `
-  mutation UpdateIndividualIdJob($input: UpdateIndividualIdJobInput!) {
-    updateIndividualIdJob(input: $input) { id group }
   }
 `;
 
@@ -97,6 +93,7 @@ type JobRow = {
   status: string | null;
   pendingImageUpdates: number | null;
   pretileManifestS3Key: string | null;
+  hidden?: boolean | null;
   createdAt: string;
 };
 
@@ -174,11 +171,14 @@ async function allImagesTiled(
 }
 
 async function completeLaunch(job: JobRow): Promise<void> {
-  await executeGraphql(updateProjectMutation, {
-    input: { id: job.projectId, status: 'active' },
-  });
-  await executeGraphql(updateIndividualIdJobMutation, {
-    input: { id: job.id, status: 'active', pretileManifestS3Key: null },
+  // A hidden job never put the survey into `launching`.
+  if (!job.hidden) {
+    await executeGraphql(updateProjectMutation, {
+      input: { id: job.projectId, status: 'active' },
+    });
+  }
+  await activateLaunchingJob(job.id, executeGraphql, {
+    pretileManifestS3Key: null,
   });
   if (job.pretileManifestS3Key) {
     try {

@@ -17,6 +17,7 @@ import {
   SettingRow,
   SwitchRow,
 } from './launchParts';
+import { parseLaunchResponse } from './launchResponse';
 import { LoadingProgressCard } from './LoadingProgressCard';
 
 type LaunchHandler = {
@@ -124,10 +125,12 @@ export default function HomographyLaunch({
   launching,
   setLaunchDisabled,
   setHomographyLaunchHandler,
+  hidden = false,
 }: {
   project: Schema['Project']['type'];
   annotationSet: Schema['AnnotationSet']['type'];
   launching: boolean;
+  hidden?: boolean;
   setLaunchDisabled: React.Dispatch<React.SetStateAction<boolean>>;
   setHomographyLaunchHandler: React.Dispatch<
     React.SetStateAction<LaunchHandler | null>
@@ -404,7 +407,7 @@ export default function HomographyLaunch({
           projectId: project.id,
           annotationSetId: annotationSet.id,
           batchSize: batchSizeRef.current,
-          hidden: false,
+          hidden,
           manifestS3Key: manifestKey,
           launchedCount: manifestItems.length,
           queueName: queueNameRef.current,
@@ -416,7 +419,7 @@ export default function HomographyLaunch({
         await logAdminAction(
           client,
           user.userId,
-          `Launched Homography task for ${labelCount} categories, ${manifestItems.length} pairs in annotation set "${annotationSet.name}"`,
+          `Launched ${hidden ? 'admin-only ' : ''}Homography task for ${labelCount} categories, ${manifestItems.length} pairs in annotation set "${annotationSet.name}"`,
           project.id,
           (project as any).organizationId,
         ).catch(console.error);
@@ -430,6 +433,7 @@ export default function HomographyLaunch({
     annotationSet.name,
     categoryOptions.length,
     client,
+    hidden,
     project.id,
     selectedCategories.length,
     setHomographyLaunchHandler,
@@ -611,10 +615,11 @@ async function sendLaunchRequest(
 ) {
   const requestPayload = JSON.stringify(payload);
   try {
-    await (client as any).mutations.launchHomography(
+    const result = await (client as any).mutations.launchHomography(
       { request: requestPayload },
       { retry: false },
     );
+    parseLaunchResponse(result, 'Homography launch failed');
   } catch (error: any) {
     if (shouldIgnoreLaunchError(error)) {
       console.warn('Ignoring launch lambda timeout response', error);

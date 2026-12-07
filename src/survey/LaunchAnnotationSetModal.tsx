@@ -1,6 +1,6 @@
 import { Button } from '@/components/ui/button';
 import { Spinner } from '@/components/ui/spinner';
-import { useContext, useState } from 'react';
+import { useContext, useState, type ReactNode } from 'react';
 import { Schema } from '../amplify/client-schema';
 import { GlobalContext, UserContext } from '../Context';
 import { Body, Footer, Header, Modal, Title } from '../Modal';
@@ -12,6 +12,7 @@ import HomographyLaunch from './HomographyLaunch';
 import IndividualId from './IndividualId';
 import InfoTagsLaunch from './InfoTagsLaunch';
 import { LaunchLabelContext, type LaunchLabel } from './launchLabel';
+import { Banner } from './launchParts';
 import QCReview from './QCReview';
 import SpeciesLabelling from './SpeciesLabelling';
 
@@ -24,11 +25,19 @@ type LaunchHandlerType = {
 
 type LaunchTaskType = WorkflowType | 'herd-linker';
 
+const ADMIN_ONLY_TASK_TYPES: LaunchTaskType[] = [
+  'qc-review',
+  'homographies',
+  'individual-id',
+  'herd-linker',
+];
+
 export default function LaunchAnnotationSetModal({
   show,
   project,
   annotationSet,
   onOptimisticStatus,
+  adminOnly = false,
 }: {
   show: boolean;
   project: Schema['Project']['type'];
@@ -37,8 +46,12 @@ export default function LaunchAnnotationSetModal({
     projectId: string,
     status: Schema['Project']['type']['status'],
   ) => void;
+  adminOnly?: boolean;
 }) {
-  const [taskType, setTaskType] = useState<LaunchTaskType>('species-labelling');
+  const initialTaskType: LaunchTaskType = adminOnly
+    ? ADMIN_ONLY_TASK_TYPES[0]
+    : 'species-labelling';
+  const [taskType, setTaskType] = useState<LaunchTaskType>(initialTaskType);
   const [launching, setLaunching] = useState(false);
   const [progressMessage, setProgressMessage] = useState<string>('');
   const [launchError, setLaunchError] = useState<string>('');
@@ -64,19 +77,8 @@ export default function LaunchAnnotationSetModal({
   const { cognitoGroups } = useContext(UserContext)!;
   const canLinkHerds = cognitoGroups.includes('sysadmin');
 
-  // Task type for each tab, in render order.
-  const tabTaskTypes: LaunchTaskType[] = [
-    'species-labelling',
-    'false-negatives',
-    'qc-review',
-    'info-tags',
-    'homographies',
-    'individual-id',
-    'herd-linker',
-  ];
-
   function onClose() {
-    setTaskType('species-labelling');
+    setTaskType(initialTaskType);
     setProgressMessage('');
     setLaunchError('');
     showModal(null);
@@ -87,9 +89,8 @@ export default function LaunchAnnotationSetModal({
     setLaunching(true);
     setLaunchError('');
 
-    // Set optimistic status immediately so the project is blocked for the
-    // user even before the modal closes, preventing rapid re-launches.
-    onOptimisticStatus?.(project.id, 'launching');
+    // Block repeat team launches while the request is pending.
+    if (!adminOnly) onOptimisticStatus?.(project.id, 'launching');
 
     try {
       switch (taskType) {
@@ -141,7 +142,7 @@ export default function LaunchAnnotationSetModal({
             await herdLinkerLaunchHandler.execute(setProgressMessage, () => {});
           }
           // Launched from the browser, so no backend resets the project status.
-          onOptimisticStatus?.(project.id, originalStatus);
+          if (!adminOnly) onOptimisticStatus?.(project.id, originalStatus);
           // Lets open Surveys pages pick up the new job.
           await client.mutations
             .updateProjectMemberships({ projectId: project.id })
@@ -152,7 +153,7 @@ export default function LaunchAnnotationSetModal({
       // Keep the modal open on failure: closing it silently made a failed
       // launch look like it had been accepted.
       console.error('Launch error', error);
-      onOptimisticStatus?.(project.id, originalStatus);
+      if (!adminOnly) onOptimisticStatus?.(project.id, originalStatus);
       setProgressMessage('');
       setLaunchError(
         error instanceof Error ? error.message : 'Failed to launch the task',
@@ -164,91 +165,146 @@ export default function LaunchAnnotationSetModal({
     onClose();
   }
 
+  const allTabs: {
+    type: LaunchTaskType;
+    label: string;
+    content: ReactNode;
+  }[] = [
+    {
+      type: 'species-labelling',
+      label: 'Species Labelling',
+      content: (
+        <SpeciesLabelling
+          project={project}
+          annotationSet={annotationSet}
+          launching={launching}
+          setLaunchDisabled={setLaunchDisabled}
+          setSpeciesLaunchHandler={setSpeciesLaunchHandler as any}
+        />
+      ),
+    },
+    {
+      type: 'false-negatives',
+      label: 'False Negatives',
+      content: (
+        <FalseNegatives
+          project={project}
+          annotationSet={annotationSet}
+          launching={launching}
+          setLaunchDisabled={setLaunchDisabled}
+          setFalseNegativesLaunchHandler={setFalseNegativesLaunchHandler as any}
+        />
+      ),
+    },
+    {
+      type: 'qc-review',
+      label: 'Review',
+      content: (
+        <QCReview
+          project={project}
+          annotationSet={annotationSet}
+          launching={launching}
+          setLaunchDisabled={setLaunchDisabled}
+          setQCLaunchHandler={setQCLaunchHandler as any}
+          hidden={adminOnly}
+        />
+      ),
+    },
+    {
+      type: 'info-tags',
+      label: 'Info Tags',
+      content: (
+        <InfoTagsLaunch
+          project={project}
+          annotationSet={annotationSet}
+          launching={launching}
+          setLaunchDisabled={setLaunchDisabled}
+          setInfoTagsLaunchHandler={setInfoTagsLaunchHandler as any}
+        />
+      ),
+    },
+    {
+      type: 'homographies',
+      label: 'Homographies',
+      content: (
+        <HomographyLaunch
+          project={project}
+          annotationSet={annotationSet}
+          launching={launching}
+          setLaunchDisabled={setLaunchDisabled}
+          setHomographyLaunchHandler={setHomographyLaunchHandler as any}
+          hidden={adminOnly}
+        />
+      ),
+    },
+    {
+      type: 'individual-id',
+      label: 'ChainLinker',
+      content: (
+        <IndividualId
+          project={project}
+          annotationSet={annotationSet}
+          launching={launching}
+          setLaunchDisabled={setLaunchDisabled}
+          setIndividualIdLaunchHandler={setIndividualIdLaunchHandler as any}
+          hidden={adminOnly}
+        />
+      ),
+    },
+    ...(canLinkHerds
+      ? [
+          {
+            type: 'herd-linker' as const,
+            label: 'Herd Linker',
+            content: (
+              <HerdLinker
+                project={project}
+                annotationSet={annotationSet}
+                launching={launching}
+                setLaunchDisabled={setLaunchDisabled}
+                setHerdLinkerLaunchHandler={setHerdLinkerLaunchHandler}
+                hidden={adminOnly}
+              />
+            ),
+          },
+        ]
+      : []),
+  ];
+  const tabs = adminOnly
+    ? allTabs.filter((tab) => ADMIN_ONLY_TASK_TYPES.includes(tab.type))
+    : allTabs;
+
   return (
     <Modal show={show} strict={true} size='lg' disabled={launching}>
       <Header>
-        <Title>Launch for Manual Annotation</Title>
+        <Title>
+          {adminOnly ? 'Launch Admin-Only Job' : 'Launch for Manual Annotation'}
+        </Title>
       </Header>
       <Body>
         <form>
           <LaunchLabelContext.Provider value={setLaunchLabel}>
+            {adminOnly && (
+              <div className='mb-3'>
+                <Banner tone='info'>
+                  This job runs beside any job already on the survey. Only
+                  sysadmins can see it; annotators will not.
+                </Banner>
+              </div>
+            )}
             <Tabs
               onTabChange={(tab) => {
                 if (launching) return;
-                const next = tabTaskTypes[tab];
+                const next = tabs[tab]?.type;
                 if (next) setTaskType(next);
               }}
               disableSwitching={launching}
             >
-              <Tab label='Species Labelling'>
-                <SpeciesLabelling
-                  project={project}
-                  annotationSet={annotationSet}
-                  launching={launching}
-                  setLaunchDisabled={setLaunchDisabled}
-                  setSpeciesLaunchHandler={setSpeciesLaunchHandler as any}
-                />
-              </Tab>
-              <Tab label='False Negatives'>
-                <FalseNegatives
-                  project={project}
-                  annotationSet={annotationSet}
-                  launching={launching}
-                  setLaunchDisabled={setLaunchDisabled}
-                  setFalseNegativesLaunchHandler={
-                    setFalseNegativesLaunchHandler as any
-                  }
-                />
-              </Tab>
-              <Tab label='Review'>
-                <QCReview
-                  project={project}
-                  annotationSet={annotationSet}
-                  launching={launching}
-                  setLaunchDisabled={setLaunchDisabled}
-                  setQCLaunchHandler={setQCLaunchHandler as any}
-                />
-              </Tab>
-              <Tab label='Info Tags'>
-                <InfoTagsLaunch
-                  project={project}
-                  annotationSet={annotationSet}
-                  launching={launching}
-                  setLaunchDisabled={setLaunchDisabled}
-                  setInfoTagsLaunchHandler={setInfoTagsLaunchHandler as any}
-                />
-              </Tab>
-              <Tab label='Homographies'>
-                <HomographyLaunch
-                  project={project}
-                  annotationSet={annotationSet}
-                  launching={launching}
-                  setLaunchDisabled={setLaunchDisabled}
-                  setHomographyLaunchHandler={setHomographyLaunchHandler as any}
-                />
-              </Tab>
-              <Tab label='ChainLinker'>
-                <IndividualId
-                  project={project}
-                  annotationSet={annotationSet}
-                  launching={launching}
-                  setLaunchDisabled={setLaunchDisabled}
-                  setIndividualIdLaunchHandler={
-                    setIndividualIdLaunchHandler as any
-                  }
-                />
-              </Tab>
-              {canLinkHerds && (
-                <Tab label='Herd Linker'>
-                  <HerdLinker
-                    project={project}
-                    annotationSet={annotationSet}
-                    launching={launching}
-                    setLaunchDisabled={setLaunchDisabled}
-                    setHerdLinkerLaunchHandler={setHerdLinkerLaunchHandler}
-                  />
+              {tabs.map((tab) => (
+                <Tab key={tab.type} label={tab.label}>
+                  {tab.content}
                 </Tab>
-              )}
+              ))}
             </Tabs>
           </LaunchLabelContext.Provider>
         </form>
