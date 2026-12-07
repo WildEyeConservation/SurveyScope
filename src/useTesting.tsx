@@ -9,6 +9,7 @@ import {
 import { GlobalContext, ProjectContext } from './Context';
 import type { Identifiable } from './TaskBuffer';
 import { awaitLatest, dataOrThrow, retryUntilDone } from './retryUntilDone';
+import { shuffle } from './shuffle';
 import { fetchAllPaginatedResults } from './utils';
 
 // Pagination ignores GraphQL errors.
@@ -120,8 +121,8 @@ export default function useTesting(
       .filter(
         (location, index, self) =>
           index === self.findIndex((t) => t.locationId === location.locationId),
-      )
-      .reverse();
+      );
+    const seenIds = new Set(seenLocations.map((l) => l.locationId));
 
     const testLocations = [];
     for (const preset of presets) {
@@ -129,14 +130,13 @@ export default function useTesting(
         strict(client.models.TestPresetLocation.locationsByTestPresetId),
         {
           testPresetId: preset.testPresetId,
-          selectionSet: ['locationId', 'createdAt', 'annotationSetId'] as const,
+          selectionSet: ['locationId', 'annotationSetId'] as const,
         },
       );
 
       testLocations.push(
         ...locations.map((l) => ({
           locationId: l.locationId,
-          createdAt: l.createdAt,
           annotationSetId: l.annotationSetId,
           testPresetId: preset.testPresetId,
         })),
@@ -148,33 +148,16 @@ export default function useTesting(
       testLocations.map((l) => `${l.testPresetId}:${l.locationId}`),
     );
 
-    // newest test locations, that have not yet been seen, are first up in the array
-    const locations = testLocations
-      .filter(
-        (l) =>
-          l !== null &&
-          !seenLocations.some((sl) => sl.locationId === l.locationId),
-      )
-      .sort(
-        (a, b) =>
-          new Date(b.createdAt ?? 0).getTime() -
-          new Date(a.createdAt ?? 0).getTime(),
-      );
-
-    // add seen locations to the end of the array as backup (only if still part of current test presets)
-    for (const seenLocation of seenLocations) {
-      const key = `${seenLocation.testPresetId}:${seenLocation.locationId}`;
-      if (testKeys.has(key)) {
-        locations.push({
-          locationId: seenLocation.locationId,
-          createdAt: seenLocation.createdAt,
-          annotationSetId: seenLocation.annotationSetId,
-          testPresetId: seenLocation.testPresetId,
-        });
-      }
-    }
-
-    return locations.map((l) => ({
+    // Shuffled so tests added together (often one label) are not served in a row.
+    const unseen = shuffle(
+      testLocations.filter((l) => !seenIds.has(l.locationId)),
+    );
+    const seen = shuffle(
+      seenLocations.filter((l) =>
+        testKeys.has(`${l.testPresetId}:${l.locationId}`),
+      ),
+    );
+    return [...unseen, ...seen].map((l) => ({
       locationId: l.locationId,
       annotationSetId: l.annotationSetId,
       testPresetId: l.testPresetId,
