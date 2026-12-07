@@ -328,9 +328,21 @@ export async function launchHerdLinkJob(
     categoryId: string;
     name: string;
     candidates: HerdCandidate[];
+    hidden?: boolean;
   },
   onProgress?: (message: string) => void,
 ): Promise<string> {
+  if (input.hidden) {
+    const { data: project } = await client.models.Project.get(
+      { id: input.projectId },
+      { selectionSet: ['status'] },
+    );
+    if (project?.status !== 'active') {
+      throw new Error(
+        'The survey is busy. Try again once it has finished launching.',
+      );
+    }
+  }
   const models = herdModels(client);
   const { data: job } = await models.HerdLinkJob.create({
     projectId: input.projectId,
@@ -339,6 +351,7 @@ export async function launchHerdLinkJob(
     name: input.name,
     status: 'launching',
     totalCandidates: input.candidates.length,
+    ...(input.hidden ? { hidden: true } : {}),
     group: input.organizationId,
   });
   if (!job?.id) throw new Error('Could not create the Herd Linker job');

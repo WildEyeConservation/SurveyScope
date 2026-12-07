@@ -19,6 +19,7 @@ import {
   LaunchSummary,
   SettingRow,
 } from './launchParts';
+import { parseLaunchResponse } from './launchResponse';
 import { LoadingProgressCard } from './LoadingProgressCard';
 import { pickZoomPreviewCandidates } from './zoomPreview';
 import ZoomSetting from './ZoomSetting';
@@ -58,10 +59,12 @@ export default function QCReview({
   launching,
   setLaunchDisabled,
   setQCLaunchHandler,
+  hidden = false,
 }: {
   project: Schema['Project']['type'];
   annotationSet: Schema['AnnotationSet']['type'];
   launching: boolean;
+  hidden?: boolean;
   setLaunchDisabled: React.Dispatch<React.SetStateAction<boolean>>;
   setQCLaunchHandler: React.Dispatch<
     React.SetStateAction<LaunchHandler | null>
@@ -306,7 +309,7 @@ export default function QCReview({
           queueName: jobNameRef.current.trim() || undefined,
           samplePercent: samplePercentRef.current,
           batchSize: batchSizeRef.current,
-          hidden: false,
+          hidden,
           zoom: zoomRef.current ?? null,
         };
         if (selectedAnnotatorIdsRef.current.length > 0) {
@@ -328,7 +331,7 @@ export default function QCReview({
         await logAdminAction(
           client,
           user.userId,
-          `Launched QC Review for category "${categoryName ?? categoryId}" in annotation set "${annotationSet.name}" (${samplePercentRef.current}% sample)`,
+          `Launched ${hidden ? 'admin-only ' : ''}QC Review for category "${categoryName ?? categoryId}" in annotation set "${annotationSet.name}" (${samplePercentRef.current}% sample)`,
           project.id,
           (project as any).organizationId,
         ).catch(console.error);
@@ -342,6 +345,7 @@ export default function QCReview({
     annotationSet.name,
     categories,
     client,
+    hidden,
     project.id,
     project.name,
     setQCLaunchHandler,
@@ -554,12 +558,13 @@ async function sendLaunchQCReviewRequest(
   const requestPayload = JSON.stringify(payload);
 
   try {
-    await (client as any).mutations.launchQCReview(
+    const result = await (client as any).mutations.launchQCReview(
       {
         request: requestPayload,
       },
       { retry: false },
     );
+    parseLaunchResponse(result, 'QC review launch failed');
   } catch (error: any) {
     // Ignore timeout errors - the Lambda may still be processing.
     if (shouldIgnoreLaunchError(error)) {

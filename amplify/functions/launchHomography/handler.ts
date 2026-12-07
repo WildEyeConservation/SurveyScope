@@ -14,6 +14,8 @@ import { randomUUID } from 'crypto';
 import pLimit from 'p-limit';
 import { enqueuePretile } from '../shared/enqueuePretile';
 import { createShadowWorkflowRun, workflowLaunchUserId } from '../workflowStats/runWriter';
+import { assertCanLaunchHidden } from '../shared/adminOnlyLaunch';
+import { findQueue } from '../shared/findVisibleQueue';
 
 // ── GraphQL queries & mutations ──
 
@@ -155,7 +157,11 @@ export const handler: LaunchHomographyHandler = async (event) => {
 
     authorizeRequest(event.identity, organizationId);
 
-    await setProjectStatus(payload.projectId, 'launching');
+    if (payload.hidden) {
+      await assertCanLaunchHidden(event.identity, payload.projectId, executeGraphql);
+    } else {
+      await setProjectStatus(payload.projectId, 'launching');
+    }
 
     const result = await handleLaunch(payload, organizationId, workflowLaunchUserId(event.identity));
 
@@ -184,6 +190,13 @@ export const handler: LaunchHomographyHandler = async (event) => {
 
 async function handleLaunch(payload: LaunchHomographyPayload, organizationId: string, launchedBy: string) {
   const { projectId, annotationSetId, batchSize, hidden, manifestS3Key, launchedCount, queueName } = payload;
+  const setStatus = hidden ? async () => {} : setProjectStatus;
+
+  // Two homography jobs could save different transforms for the same pair.
+  if (await findQueue(projectId, executeGraphql, (queue) => queue.tag === 'homography')) {
+    await setStatus(projectId, 'active');
+    throw new Error('A homography job is already running on this survey');
+  }
 
   // 1. Download the pre-computed manifest from S3
   console.log('Downloading manifest from S3', { manifestS3Key });
@@ -201,11 +214,40 @@ async function handleLaunch(payload: LaunchHomographyPayload, organizationId: st
 
   if (manifestItems.length === 0) {
     // Nothing to pre-tile or enqueue — reset project so the UI is not stuck.
-    await setProjectStatus(projectId, 'active');
+    await setStatus(projectId, 'active');
     return { queueId: null, pairCount: 0, message: 'Manifest contained no pairs' };
   }
 
   console.log('Manifest loaded', { pairCount: manifestItems.length });
+
+  const imageIds = Array.from(
+    new Set(
+      manifestItems.flatMap((item) => [item.primaryImage.id, item.secondaryImage.id])
+    )
+  );
+  if (!env.PRETILE_QUEUE_URL) {
+    throw new Error('PRETILE_QUEUE_URL not set');
+  }
+  if (!env.REFRESH_TILES_QUEUE_URL) {
+    throw new Error('REFRESH_TILES_QUEUE_URL not set');
+  }
+  const pretileQueueUrl = env.PRETILE_QUEUE_URL;
+  const refreshQueueUrl = env.REFRESH_TILES_QUEUE_URL;
+  const pretile = () =>
+    enqueuePretile({
+      projectId,
+      annotationSetId,
+      workflow: 'homography',
+      imageIds,
+      executeGraphql,
+      outputsBucket: bucketName,
+      queueUrl: pretileQueueUrl,
+      refreshQueueUrl,
+      sqsClient,
+      s3Client,
+      skipProjectStamp: hidden,
+    });
+  const hiddenPretile = hidden ? await pretile() : null;
 
   // 2. Create SQS queue
   const queueId = randomUUID();
@@ -239,6 +281,7 @@ async function handleLaunch(payload: LaunchHomographyPayload, organizationId: st
       launchedCount: launchedCount,
       observedCount: 0,
       locationManifestS3Key: manifestS3Key,
+      pretileManifestS3Key: hiddenPretile?.manifestKey ?? null,
       requeuesCompleted: 0,
       group: organizationId,
     },
@@ -267,37 +310,8 @@ async function handleLaunch(payload: LaunchHomographyPayload, organizationId: st
 
   await enqueuePairs(queueUrl, pairs);
 
-  // Pre-tile all images this launch will touch. Project stays in `launching`
-  // until reconcilePretileLaunches flips it back once every image has
-  // `Image.tiledAt` set.
-  const imageIds = Array.from(
-    new Set(
-      manifestItems.flatMap((item) => [item.primaryImage.id, item.secondaryImage.id])
-    )
-  );
-  if (!env.PRETILE_QUEUE_URL) {
-    throw new Error('PRETILE_QUEUE_URL not set');
-  }
-  if (!env.REFRESH_TILES_QUEUE_URL) {
-    throw new Error('REFRESH_TILES_QUEUE_URL not set');
-  }
-  const pretileResult = await enqueuePretile({
-    projectId,
-    annotationSetId,
-    workflow: 'homography',
-    imageIds,
-    executeGraphql,
-    outputsBucket: bucketName,
-    queueUrl: env.PRETILE_QUEUE_URL,
-    refreshQueueUrl: env.REFRESH_TILES_QUEUE_URL,
-    sqsClient,
-    s3Client,
-  });
-
-  // When every image was already fresh, no manifest was written and the
-  // reconciler will never flip this project back to 'active'. Flip it here so
-  // the UI isn't stuck in 'launching' for a project that had no tiling work.
-  if (pretileResult.noWorkNeeded) {
+  if (!hidden && (await pretile()).noWorkNeeded) {
+    // No manifest was written, so the reconciler won't reset the status.
     await setProjectStatus(projectId, 'active');
   }
 

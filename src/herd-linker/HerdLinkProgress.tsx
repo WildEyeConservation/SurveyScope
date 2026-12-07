@@ -43,12 +43,16 @@ type JobProgress = {
 
 export default function HerdLinkJobsProgress({
   projectId,
+  jobId,
+  badge,
   actions,
   onIdle,
   className,
   style,
 }: {
   projectId: string;
+  jobId?: string;
+  badge?: ReactNode;
   actions?: ReactNode;
   onIdle?: () => void;
   className?: string;
@@ -74,7 +78,7 @@ export default function HerdLinkJobsProgress({
               selectionSet: ['id', 'status', 'totalCandidates', 'createdAt'],
             },
           )
-        ).filter(isOpenJob);
+        ).filter((job) => isOpenJob(job) && (!jobId || job.id === jobId));
         const next = await Promise.all(
           open.map(async (job) => {
             const total = job.totalCandidates ?? 0;
@@ -117,12 +121,13 @@ export default function HerdLinkJobsProgress({
       cancelled = true;
       clearInterval(interval);
     };
-  }, [projectId, client]);
+  }, [projectId, jobId, client]);
 
   if (jobs.length === 0) return null;
   return (
     <div className={className} style={style}>
       <div className='flex grow flex-col gap-2'>
+        {badge}
         {jobs.map((job) => (
           <div key={job.id} className='flex flex-col'>
             {job.launching ? (

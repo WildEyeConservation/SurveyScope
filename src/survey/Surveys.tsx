@@ -63,7 +63,9 @@ const PROJECT_SELECTION_SET = [
   'queues.name',
   'queues.tag',
   'queues.cancelAfter',
+  'queues.hidden',
   'individualIdJobs.id',
+  'individualIdJobs.name',
   'individualIdJobs.status',
   'imageSets.imageCount',
 ] as const;
@@ -71,6 +73,12 @@ const PROJECT_SELECTION_SET = [
 // Frontend changes can precede the master-only backend deployment.
 const projectSelectionSet = (): string[] => [
   ...PROJECT_SELECTION_SET,
+  ...(hasModelField('Queue', 'pretileManifestS3Key')
+    ? ['queues.pretileManifestS3Key']
+    : []),
+  ...(hasModelField('IndividualIdJob', 'hidden')
+    ? ['individualIdJobs.hidden']
+    : []),
   ...(hasModelField('Project', 'herdLinkJobs')
     ? [
         'herdLinkJobs.id',
@@ -80,15 +88,74 @@ const projectSelectionSet = (): string[] => [
         'herdLinkJobs.annotationSetId',
         'herdLinkJobs.categoryId',
         'herdLinkJobs.totalCandidates',
+        ...(hasModelField('HerdLinkJob', 'hidden')
+          ? ['herdLinkJobs.hidden']
+          : []),
       ]
     : []),
 ];
 
-type HerdLinkJobRow = Parameters<typeof isOpenJob>[0];
+type HerdLinkJobRow = Parameters<typeof isOpenJob>[0] & {
+  hidden?: boolean | null;
+};
 const openHerdLinkJobs = (project: unknown): HerdLinkJobRow[] =>
   ((project as { herdLinkJobs?: HerdLinkJobRow[] }).herdLinkJobs ?? []).filter(
     isOpenJob,
   );
+
+type SurveyJob = {
+  kind: 'queue' | 'chainLinker' | 'herdLinker';
+  id: string;
+  name: string;
+  hidden: boolean;
+  preparing: boolean;
+  status?: string | null;
+};
+
+function surveyJobs(project: Schema['Project']['type']): SurveyJob[] {
+  type QueueRow = {
+    id: string;
+    name?: string | null;
+    tag?: string | null;
+    hidden?: boolean | null;
+    pretileManifestS3Key?: string | null;
+  };
+  type ChainLinkerRow = {
+    id: string;
+    name?: string | null;
+    status?: string | null;
+    hidden?: boolean | null;
+  };
+  const queues = (project.queues as QueueRow[]).map((queue): SurveyJob => ({
+    kind: 'queue',
+    id: queue.id,
+    name: queue.name || queue.tag || 'Job',
+    hidden: !!queue.hidden,
+    preparing: !!queue.pretileManifestS3Key,
+  }));
+  const chainLinkers = (
+    ((project as { individualIdJobs?: ChainLinkerRow[] }).individualIdJobs ??
+      []) as ChainLinkerRow[]
+  )
+    .filter((job) => job.status === 'active' || job.status === 'launching')
+    .map((job): SurveyJob => ({
+      kind: 'chainLinker',
+      id: job.id,
+      name: job.name || 'ChainLinker',
+      hidden: !!job.hidden,
+      preparing: false,
+      status: job.status,
+    }));
+  const herdLinkers = openHerdLinkJobs(project).map((job): SurveyJob => ({
+    kind: 'herdLinker',
+    id: job.id,
+    name: job.name || 'Herd Linker',
+    hidden: !!job.hidden,
+    preparing: false,
+    status: job.status,
+  }));
+  return [...queues, ...chainLinkers, ...herdLinkers];
+}
 
 const projectQueryKey = (id: string) =>
   ['surveys-project-details', id] as const;
@@ -111,7 +178,13 @@ export default function Surveys() {
     myMembershipHook: myProjectsHook,
     isOrganizationAdmin,
     user,
+    cognitoGroups,
   } = useContext(UserContext)!;
+  const isSysadmin = cognitoGroups.includes('sysadmin');
+  const canAdminLaunch =
+    isSysadmin &&
+    hasModelField('IndividualIdJob', 'hidden') &&
+    hasModelField('Queue', 'pretileManifestS3Key');
   const activeUploadProjectId = useActiveUploadProjectId();
   const { deletingProjectId, resumingProjectId } = useUploadUi();
   const uploadActive = activeUploadProjectId !== null;
@@ -125,6 +198,8 @@ export default function Surveys() {
   const [selectedAnnotationSet, setSelectedAnnotationSet] = useState<
     Schema['AnnotationSet']['type'] | null
   >(null);
+  const [selectedJob, setSelectedJob] = useState<SurveyJob | null>(null);
+  const [adminLaunch, setAdminLaunch] = useState(false);
 
   // Initialize search from localStorage or use default
   const getInitialSearch = () => {
@@ -457,28 +532,21 @@ export default function Surveys() {
 
   function renderKeepJob(
     project: Schema['Project']['type'],
+    queueId: string,
     disabled: boolean,
     size?: 'sm',
   ) {
-    const warnedQueues = project.queues.filter(
-      (queue: { cancelAfter?: string | null }) => queue.cancelAfter,
-    );
-    if (warnedQueues.length === 0) return null;
-    const cancelAfter = warnedQueues
-      .map((queue: { cancelAfter?: string | null }) => queue.cancelAfter!)
-      .sort()[0];
+    const cancelAfter = (
+      project.queues as { id: string; cancelAfter?: string | null }[]
+    ).find((queue) => queue.id === queueId)?.cancelAfter;
+    if (!cancelAfter) return null;
     return (
       <Button
         size={size}
         variant='primary'
         disabled={disabled}
         title={`Inactive for over 60 days. Cancels on ${new Date(cancelAfter).toLocaleDateString()} unless kept.`}
-        onClick={() =>
-          handleKeepJob(
-            project.id,
-            warnedQueues.map((queue: { id: string }) => queue.id),
-          )
-        }
+        onClick={() => handleKeepJob(project.id, [queueId])}
         style={{ whiteSpace: 'nowrap' }}
       >
         Keep job
@@ -487,41 +555,47 @@ export default function Surveys() {
   }
 
   async function handleCancelJob() {
-    const previousStatus = selectedProject!.status;
-    updateProjectInCache(selectedProject!.id, (prev) =>
+    const project = selectedProject!;
+    const job = selectedJob;
+    if (!job) return;
+    const previousStatus = project.status;
+    const restoreStatus = () =>
+      updateProjectInCache(project.id, (prev) =>
+        prev ? { ...prev, status: previousStatus } : prev,
+      );
+    const jobLabel = job.hidden
+      ? `admin-only job "${job.name}"`
+      : `"${job.name}"`;
+    updateProjectInCache(project.id, (prev) =>
       prev ? { ...prev, status: 'updating' } : prev,
     );
 
     try {
-      const herdJobs = openHerdLinkJobs(selectedProject);
-      if (herdJobs.length > 0) {
-        let busy = 0;
-        for (const job of herdJobs) {
-          if (job.status !== 'active') {
-            busy++;
-            continue;
-          }
-          const result = await cancelHerdLinkJob(
-            client,
-            job.id,
-            user.userId,
-            selectedProject!.organizationId,
+      if (job.kind === 'herdLinker') {
+        if (job.status !== 'active') {
+          restoreStatus();
+          alert(
+            'A herd is being launched or linked right now. Try again once that has finished.',
           );
-          busy += result.stillLinking;
-          if (result.cancelled) {
-            await logAdminAction(
-              client,
-              user.userId,
-              `Cancelled Herd Linker job "${job.name}" for project "${selectedProject!.name}"`,
-              selectedProject!.id,
-              selectedProject!.organizationId,
-            );
-          }
+          return;
         }
-        if (busy > 0) {
-          updateProjectInCache(selectedProject!.id, (prev) =>
-            prev ? { ...prev, status: previousStatus } : prev,
+        const result = await cancelHerdLinkJob(
+          client,
+          job.id,
+          user.userId,
+          project.organizationId,
+        );
+        if (result.cancelled) {
+          await logAdminAction(
+            client,
+            user.userId,
+            `Cancelled Herd Linker job ${jobLabel} for project "${project.name}"`,
+            project.id,
+            project.organizationId,
           );
+        }
+        if (result.stillLinking > 0) {
+          restoreStatus();
           alert(
             'A herd is being launched or linked right now. Try again once that has finished.',
           );
@@ -529,55 +603,43 @@ export default function Surveys() {
         return;
       }
 
-      // cancel an Individual ID job if one is in flight
-      try {
-        const { data: iidJobs } = await (
-          client.models as any
-        ).IndividualIdJob.individualIdJobsByProjectId(
-          { projectId: selectedProject!.id },
-          { selectionSet: ['id', 'status'] },
-        );
-        const iidJob = (iidJobs || []).find(
-          (j: any) => j.status === 'active' || j.status === 'launching',
-        );
-        if (iidJob) {
-          // The mutation closes the job's workflow run as well. Generated
-          // client types come from the deployed outputs, so it is resolved at
-          // runtime; before that deploy the direct update still works.
-          const cancelJob = (
-            client.mutations as unknown as Record<string, unknown>
-          ).cancelIndividualIdJob;
-          if (typeof cancelJob === 'function') {
-            const { errors } = await (
-              cancelJob as (args: { jobId: string }) => Promise<{
-                errors?: { message?: string }[];
-              }>
-            )({ jobId: iidJob.id });
-            if (errors?.length) {
-              throw new Error(errors.map((e) => e.message).join('; '));
-            }
-          } else {
-            await (client.models as any).IndividualIdJob.update({
-              id: iidJob.id,
-              status: 'cancelled',
-            });
+      if (job.kind === 'chainLinker') {
+        // Mutation may be missing from generated types until deployed.
+        const cancelJob = (
+          client.mutations as unknown as Record<string, unknown>
+        ).cancelIndividualIdJob;
+        if (typeof cancelJob === 'function') {
+          const { errors } = await (
+            cancelJob as (args: { jobId: string }) => Promise<{
+              errors?: { message?: string }[];
+            }>
+          )({ jobId: job.id });
+          if (errors?.length) {
+            restoreStatus();
+            alert(errors.map((e) => e.message).join('; '));
+            return;
           }
-          await logAdminAction(
-            client,
-            user.userId,
-            `Cancelled ChainLinker job for project "${selectedProject!.name}"`,
-            selectedProject!.id,
-            selectedProject!.organizationId,
-          );
-          return;
+        } else {
+          await (client.models as any).IndividualIdJob.update({
+            id: job.id,
+            status: 'cancelled',
+          });
         }
-      } catch (e) {
-        console.error('Failed to cancel Individual ID job', e);
+        await logAdminAction(
+          client,
+          user.userId,
+          `Cancelled ChainLinker job ${jobLabel} for project "${project.name}"`,
+          project.id,
+          project.organizationId,
+        );
+        return;
       }
 
-      const job = selectedProject?.queues[0];
-
-      if (!job?.url) {
+      const queue = (
+        project.queues as { id: string; url?: string | null }[]
+      ).find((q) => q.id === job.id);
+      if (!queue?.url) {
+        restoreStatus();
         alert('An unknown error occurred. Please try again later.');
         return;
       }
@@ -586,19 +648,17 @@ export default function Surveys() {
       await logAdminAction(
         client,
         user.userId,
-        `Cancelled queue job "${job.tag || job.name || 'Unknown'}" for project "${selectedProject!.name}"`,
-        selectedProject!.id,
-        selectedProject!.organizationId,
+        `Cancelled queue job ${jobLabel} for project "${project.name}"`,
+        project.id,
+        project.organizationId,
       );
     } catch (error) {
-      updateProjectInCache(selectedProject!.id, (prev) =>
-        prev ? { ...prev, status: previousStatus } : prev,
-      );
+      restoreStatus();
       alert('An unknown error occurred. Please try again later.');
       console.error(error);
     } finally {
       await client.mutations.updateProjectMemberships({
-        projectId: selectedProject!.id,
+        projectId: project.id,
       });
     }
   }
@@ -683,7 +743,7 @@ export default function Surveys() {
             setSelectedAnnotationSet(annotationSet);
             showModal('annotationCount');
           }}
-          disabled={disabled || hasJobs}
+          disabled={disabled}
         >
           Details
         </Button>
@@ -693,9 +753,10 @@ export default function Surveys() {
           onClick={() => {
             setSelectedProject(project);
             setSelectedAnnotationSet(annotationSet);
+            setAdminLaunch(false);
             showModal('launchAnnotationSet');
           }}
-          disabled={disabled || hasJobs}
+          disabled={disabled}
         >
           Launch
         </Button>
@@ -722,7 +783,7 @@ export default function Surveys() {
             } as Schema['AnnotationSet']['type']);
             showModal('annotationSetResults');
           }}
-          disabled={disabled || hasJobs}
+          disabled={disabled}
         >
           Results
         </Button>
@@ -746,6 +807,7 @@ export default function Surveys() {
     project: Schema['Project']['type'],
     disabled: boolean,
     hasJobs: boolean,
+    hasTeamJob: boolean,
     options: { wrap?: boolean; size?: 'sm' } = {},
   ) {
     // Mobile view should never be compact, so ignore compactMode when isMobile is true
@@ -779,14 +841,32 @@ export default function Surveys() {
               className={`flex items-center justify-between ${gapClass} flex-wrap`}
             >
               <div style={{ fontSize: '16px' }}>{annotationSet.name}</div>
-              {!hasJobs &&
-                renderAnnotationSetActions(
-                  project,
-                  annotationSet,
-                  disabled,
-                  hasJobs,
-                  { wrap, size },
+              <div className={`flex flex-wrap ${gapClass}`}>
+                {!hasTeamJob &&
+                  renderAnnotationSetActions(
+                    project,
+                    annotationSet,
+                    disabled,
+                    hasJobs,
+                    { wrap, size },
+                  )}
+                {canAdminLaunch && (
+                  <Button
+                    size={size}
+                    variant='info'
+                    title='Launch a job only sysadmins can see, beside any running job'
+                    onClick={() => {
+                      setSelectedProject(project);
+                      setSelectedAnnotationSet(annotationSet);
+                      setAdminLaunch(true);
+                      showModal('launchAnnotationSet');
+                    }}
+                    disabled={disabled}
+                  >
+                    Admin Launch
+                  </Button>
                 )}
+              </div>
             </div>
           </div>
         ))}
@@ -911,6 +991,135 @@ export default function Surveys() {
     );
   }
 
+  function isJobShown(project: Schema['Project']['type'], job: SurveyJob) {
+    if (job.hidden) return isSysadmin;
+    return job.kind === 'queue'
+      ? project.status !== 'launching'
+      : project.status === 'active';
+  }
+
+  function renderJobs(
+    project: Schema['Project']['type'],
+    jobs: SurveyJob[],
+    disabled: boolean,
+    card: boolean,
+  ) {
+    const size = card || compactMode ? 'sm' : undefined;
+    const gapClass = !card && compactMode ? 'gap-1' : 'gap-2';
+    const shown = jobs.filter((job) => isJobShown(project, job));
+    const hiddenFromViewer =
+      !isSysadmin &&
+      jobs.some((job) => job.hidden) &&
+      !jobs.some((job) => !job.hidden);
+    if (shown.length === 0 && !hiddenFromViewer) return null;
+
+    const actions = (job: SurveyJob, actionsDisabled: boolean) => (
+      <div className={`flex ${gapClass} flex-wrap justify-end`}>
+        <Button
+          size={size}
+          className='flex items-center justify-center'
+          disabled={actionsDisabled}
+          variant='primary'
+          onClick={() => navigate(`/jobs`)}
+        >
+          <SquareArrowOutUpRight />
+        </Button>
+        <Button
+          size={size}
+          className='flex items-center justify-center'
+          disabled={actionsDisabled}
+          variant='danger'
+          onClick={() => {
+            setSelectedProject(project);
+            setSelectedJob(job);
+            showModal('deleteJob');
+          }}
+        >
+          <X />
+        </Button>
+      </div>
+    );
+    const badge = (job: SurveyJob) =>
+      job.hidden ? (
+        <Badge
+          variant='secondary'
+          style={{ width: 'fit-content', fontSize: card ? '12px' : '14px' }}
+        >
+          Admin only
+        </Badge>
+      ) : null;
+    const rowClass = `flex flex-row items-center ${gapClass} w-full`;
+
+    return (
+      <div
+        className={`flex w-full flex-col ${gapClass} ${
+          card && isMobile ? 'border-t border-light pt-4' : ''
+        }`}
+        style={card ? undefined : { maxWidth: '500px' }}
+      >
+        {hiddenFromViewer && (
+          <i style={{ fontSize: '14px' }}>
+            An admin job is running on this survey.
+          </i>
+        )}
+        {shown.map((job) => {
+          if (job.kind === 'herdLinker') {
+            return (
+              <HerdLinkJobsProgress
+                key={job.id}
+                projectId={project.id}
+                jobId={job.id}
+                badge={badge(job)}
+                className={rowClass}
+                onIdle={() => refreshProject(project.id)}
+                actions={actions(job, false)}
+              />
+            );
+          }
+          if (job.kind === 'chainLinker') {
+            return (
+              <div key={job.id} className={rowClass}>
+                <div className='flex grow flex-col gap-1'>
+                  {badge(job)}
+                  <IndividualIdProgress projectId={project.id} jobId={job.id} />
+                </div>
+                {actions(job, false)}
+              </div>
+            );
+          }
+          const scanning = scanningProjects.has(job.id);
+          return (
+            <div key={job.id} className={rowClass}>
+              <div className='flex grow flex-col gap-1'>
+                {badge(job)}
+                {job.preparing ? (
+                  <div className='flex items-center gap-2'>
+                    <Spinner animation='border' size='sm' />
+                    <span>Preparing images...</span>
+                  </div>
+                ) : (
+                  <ProjectProgress
+                    projectId={project.id}
+                    queueId={job.id}
+                    onScanningChange={(isScanning) => {
+                      setScanningProjects((prev) => {
+                        const next = new Set(prev);
+                        isScanning ? next.add(job.id) : next.delete(job.id);
+                        return next;
+                      });
+                    }}
+                  />
+                )}
+              </div>
+              {renderKeepJob(project, job.id, disabled, size) ??
+                actions(job, disabled || scanning)}
+            </div>
+          );
+        })}
+      </div>
+    );
+  }
+
   const tableData = sortedProjects.map((project) => {
     const disabled =
       project.status === 'uploading' ||
@@ -919,14 +1128,10 @@ export default function Surveys() {
       project.status === 'updating' ||
       project.status === 'deleting';
 
-    const hasQueueOrRegisterJob =
-      project.status !== 'launching' && project.queues.length > 0;
-    const hasIndividualIdJob = projectsWithIndividualIdJob.has(project.id);
-    const hasHerdLinkJob = projectsWithHerdLinkJob.has(project.id);
-    // Combined signal used to lock the survey row down (disable Edit/Add/
-    // Delete, hide per-set actions) exactly like any other active job.
-    const hasJobs =
-      hasQueueOrRegisterJob || hasIndividualIdJob || hasHerdLinkJob;
+    const jobs = surveyJobs(project);
+    // Hidden jobs lock survey edits while allowing team launches.
+    const hasJobs = jobs.length > 0;
+    const hasTeamJob = jobs.some((job) => !job.hidden);
 
     const showResumeButton =
       !uploadActive &&
@@ -995,119 +1200,8 @@ export default function Surveys() {
           )}
         </div>,
         <div className={`flex flex-col md:flex-row ${columnGapClass}`}>
-          {renderAnnotationSets(project, disabled, hasJobs)}
-          {hasQueueOrRegisterJob && (
-            <div
-              className={`flex flex-row items-center ${gapClass} w-full`}
-              style={{ maxWidth: '500px' }}
-            >
-              <div className='grow'>
-                <ProjectProgress
-                  projectId={project.id}
-                  onScanningChange={(isScanning) => {
-                    setScanningProjects((prev) => {
-                      const next = new Set(prev);
-                      isScanning
-                        ? next.add(project.id)
-                        : next.delete(project.id);
-                      return next;
-                    });
-                  }}
-                />
-              </div>
-              {renderKeepJob(
-                project,
-                disabled,
-                compactMode ? 'sm' : undefined,
-              ) ?? (
-                <div className={`flex ${gapClass} flex-wrap justify-end`}>
-                  <Button
-                    size={compactMode ? 'sm' : undefined}
-                    className='flex items-center justify-center'
-                    disabled={disabled || scanningProjects.has(project.id)}
-                    variant='primary'
-                    onClick={() => navigate(`/jobs`)}
-                  >
-                    <SquareArrowOutUpRight />
-                  </Button>
-                  <Button
-                    size={compactMode ? 'sm' : undefined}
-                    className='flex items-center justify-center'
-                    disabled={disabled || scanningProjects.has(project.id)}
-                    variant='danger'
-                    onClick={() => {
-                      setSelectedProject(project);
-                      showModal('deleteJob');
-                    }}
-                  >
-                    <X />
-                  </Button>
-                </div>
-              )}
-            </div>
-          )}
-          {project.status === 'active' && hasIndividualIdJob && (
-            <div
-              className={`flex flex-row items-center ${gapClass} w-full`}
-              style={{ maxWidth: '500px' }}
-            >
-              <div className='grow'>
-                <IndividualIdProgress projectId={project.id} />
-              </div>
-              <div className={`flex ${gapClass} flex-wrap justify-end`}>
-                <Button
-                  size={compactMode ? 'sm' : undefined}
-                  className='flex items-center justify-center'
-                  variant='primary'
-                  onClick={() => navigate(`/jobs`)}
-                >
-                  <SquareArrowOutUpRight />
-                </Button>
-                <Button
-                  size={compactMode ? 'sm' : undefined}
-                  className='flex items-center justify-center'
-                  variant='danger'
-                  onClick={() => {
-                    setSelectedProject(project);
-                    showModal('deleteJob');
-                  }}
-                >
-                  <X />
-                </Button>
-              </div>
-            </div>
-          )}
-          {project.status === 'active' && hasHerdLinkJob && (
-            <HerdLinkJobsProgress
-              projectId={project.id}
-              className={`flex flex-row items-center ${gapClass} w-full`}
-              style={{ maxWidth: '500px' }}
-              onIdle={() => refreshProject(project.id)}
-              actions={
-                <div className={`flex ${gapClass} flex-wrap justify-end`}>
-                  <Button
-                    size={compactMode ? 'sm' : undefined}
-                    className='flex items-center justify-center'
-                    variant='primary'
-                    onClick={() => navigate(`/jobs`)}
-                  >
-                    <SquareArrowOutUpRight />
-                  </Button>
-                  <Button
-                    size={compactMode ? 'sm' : undefined}
-                    className='flex items-center justify-center'
-                    variant='danger'
-                    onClick={() => {
-                      setSelectedProject(project);
-                      showModal('deleteJob');
-                    }}
-                  >
-                    <X />
-                  </Button>
-                </div>
-              }
-            />
-          )}
+          {renderAnnotationSets(project, disabled, hasJobs, hasTeamJob)}
+          {renderJobs(project, jobs, disabled, false)}
         </div>,
       ],
     };
@@ -1121,14 +1215,9 @@ export default function Surveys() {
       project.status === 'updating' ||
       project.status === 'deleting';
 
-    const hasQueueOrRegisterJob =
-      project.status !== 'launching' && project.queues.length > 0;
-    const hasIndividualIdJob = projectsWithIndividualIdJob.has(project.id);
-    const hasHerdLinkJob = projectsWithHerdLinkJob.has(project.id);
-    // Combined signal used to lock the survey row down (disable Edit/Add/
-    // Delete, hide per-set actions) exactly like any other active job.
-    const hasJobs =
-      hasQueueOrRegisterJob || hasIndividualIdJob || hasHerdLinkJob;
+    const jobs = surveyJobs(project);
+    const hasJobs = jobs.length > 0;
+    const hasTeamJob = jobs.some((job) => !job.hidden);
 
     const showResumeButton =
       !uploadActive &&
@@ -1194,117 +1283,7 @@ export default function Surveys() {
                 { wrap: true, size: 'sm' },
               )}
             </div>
-            {hasQueueOrRegisterJob && (
-              <div
-                className={`flex flex-row items-center gap-2 ${
-                  isMobile ? 'border-t border-light pt-4' : ''
-                }`}
-              >
-                <div className='grow'>
-                  <ProjectProgress
-                    projectId={project.id}
-                    onScanningChange={(isScanning) => {
-                      setScanningProjects((prev) => {
-                        const next = new Set(prev);
-                        isScanning
-                          ? next.add(project.id)
-                          : next.delete(project.id);
-                        return next;
-                      });
-                    }}
-                  />
-                </div>
-                {renderKeepJob(project, disabled, 'sm') ?? (
-                  <div className='flex flex-wrap justify-end gap-2'>
-                    <Button
-                      size='sm'
-                      className='flex items-center justify-center'
-                      disabled={disabled || scanningProjects.has(project.id)}
-                      variant='primary'
-                      onClick={() => navigate(`/jobs`)}
-                    >
-                      <SquareArrowOutUpRight />
-                    </Button>
-                    <Button
-                      size='sm'
-                      className='flex items-center justify-center'
-                      disabled={disabled || scanningProjects.has(project.id)}
-                      variant='danger'
-                      onClick={() => {
-                        setSelectedProject(project);
-                        showModal('deleteJob');
-                      }}
-                    >
-                      <X />
-                    </Button>
-                  </div>
-                )}
-              </div>
-            )}
-            {project.status === 'active' && hasIndividualIdJob && (
-              <div
-                className={`flex flex-row items-center gap-2 ${
-                  isMobile ? 'border-t border-light pt-4' : ''
-                }`}
-              >
-                <div className='grow'>
-                  <IndividualIdProgress projectId={project.id} />
-                </div>
-                <div className='flex flex-wrap justify-end gap-2'>
-                  <Button
-                    size='sm'
-                    className='flex items-center justify-center'
-                    variant='primary'
-                    onClick={() => navigate(`/jobs`)}
-                  >
-                    <SquareArrowOutUpRight />
-                  </Button>
-                  <Button
-                    size='sm'
-                    className='flex items-center justify-center'
-                    variant='danger'
-                    onClick={() => {
-                      setSelectedProject(project);
-                      showModal('deleteJob');
-                    }}
-                  >
-                    <X />
-                  </Button>
-                </div>
-              </div>
-            )}
-            {project.status === 'active' && hasHerdLinkJob && (
-              <HerdLinkJobsProgress
-                projectId={project.id}
-                className={`flex flex-row items-center gap-2 ${
-                  isMobile ? 'border-t border-light pt-4' : ''
-                }`}
-                onIdle={() => refreshProject(project.id)}
-                actions={
-                  <div className='flex flex-wrap justify-end gap-2'>
-                    <Button
-                      size='sm'
-                      className='flex items-center justify-center'
-                      variant='primary'
-                      onClick={() => navigate(`/jobs`)}
-                    >
-                      <SquareArrowOutUpRight />
-                    </Button>
-                    <Button
-                      size='sm'
-                      className='flex items-center justify-center'
-                      variant='danger'
-                      onClick={() => {
-                        setSelectedProject(project);
-                        showModal('deleteJob');
-                      }}
-                    >
-                      <X />
-                    </Button>
-                  </div>
-                }
-              />
-            )}
+            {renderJobs(project, jobs, disabled, true)}
           </div>
           <div
             className={`flex flex-col gap-2 ${
@@ -1312,7 +1291,7 @@ export default function Surveys() {
             }`}
           >
             <div className='font-semibold'>Annotation Sets</div>
-            {renderAnnotationSets(project, disabled, hasJobs, {
+            {renderAnnotationSets(project, disabled, hasJobs, hasTeamJob, {
               wrap: true,
               size: 'sm',
             })}
@@ -1491,8 +1470,9 @@ export default function Surveys() {
         title='Cancel Associated Job'
         body={
           <p className='mb-0'>
-            Are you sure you want to cancel the job associated with{' '}
-            {selectedProject?.name}?
+            Are you sure you want to cancel{' '}
+            {selectedJob?.hidden ? 'the admin-only job' : 'the job'} "
+            {selectedJob?.name}" on {selectedProject?.name}?
             <br />
             You can re-launch the job later.
           </p>
@@ -1501,6 +1481,7 @@ export default function Surveys() {
         onClose={() => {
           showModal(null);
           setSelectedProject(null);
+          setSelectedJob(null);
         }}
       />
       {selectedProject && (
@@ -1604,7 +1585,9 @@ export default function Surveys() {
       )}
       {selectedProject && selectedAnnotationSet && (
         <LaunchAnnotationSetModal
+          key={adminLaunch ? 'admin' : 'team'}
           show={modalToShow === 'launchAnnotationSet'}
+          adminOnly={adminLaunch}
           annotationSet={selectedAnnotationSet}
           project={selectedProject}
           onOptimisticStatus={(projectId, status) => {

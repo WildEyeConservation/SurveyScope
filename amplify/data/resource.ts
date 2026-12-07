@@ -579,6 +579,7 @@ const schema = a
         lastAccessedAt: a.string(),
         inactivityWarnedAt: a.string(),
         cancelAfter: a.string(),
+        pretileManifestS3Key: a.string(),
         group: a.string(),
       })
       .authorization((allow) => [allow.group('sysadmin'), allow.groupDefinedIn('group')])
@@ -810,6 +811,7 @@ const schema = a
         // ACID-decremented by the SQS fanout consumer; 0 => all images reassigned.
         pendingImageUpdates: a.integer().default(0),
         pretileManifestS3Key: a.string(),
+        hidden: a.boolean().default(false),
         group: a.string(),
       })
       .authorization((allow) => [allow.group('sysadmin'), allow.groupDefinedIn('group')])
@@ -857,6 +859,7 @@ const schema = a
         name: a.string().required(),
         status: a.string().default('active'),
         totalCandidates: a.integer().default(0),
+        hidden: a.boolean().default(false),
         group: a.string(),
       })
       .authorization((allow) => [allow.group('sysadmin'), allow.groupDefinedIn('group')])

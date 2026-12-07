@@ -4,6 +4,8 @@ import { Amplify } from 'aws-amplify';
 import { generateClient } from 'aws-amplify/data';
 import type { GraphQLResult } from '@aws-amplify/api-graphql';
 import { authorizeRequest } from '../shared/authorizeRequest';
+import { assertCanLaunchHidden } from '../shared/adminOnlyLaunch';
+import { activateLaunchingJob } from '../shared/individualIdJobStatus';
 import { enqueuePretile } from '../shared/enqueuePretile';
 import { detectTransectsById } from '../shared/detectTransects';
 import {
@@ -87,6 +89,15 @@ const createTransectMutation = /* GraphQL */ `
 const createIndividualIdJobMutation = /* GraphQL */ `
   mutation CreateIndividualIdJob($input: CreateIndividualIdJobInput!) {
     createIndividualIdJob(input: $input) { id group }
+  }
+`;
+
+const individualIdJobsByProjectIdQuery = /* GraphQL */ `
+  query IndividualIdJobsByProjectId($projectId: ID!, $nextToken: String) {
+    individualIdJobsByProjectId(projectId: $projectId, limit: 1000, nextToken: $nextToken) {
+      items { id annotationSetId categoryId status createdAt }
+      nextToken
+    }
   }
 `;
 
@@ -175,6 +186,7 @@ type LaunchIndividualIdPayload = {
   // Whether the client found linking work among images outside the survey
   // area. Older clients omit it.
   includeOutside?: boolean;
+  hidden?: boolean;
   payloadS3Key?: string;
 };
 
@@ -230,31 +242,35 @@ export const handler: LaunchIndividualIdHandler = async (event) => {
 
     authorizeRequest(event.identity, organizationId);
 
-    // Only proceed if the project is currently `active` (blocks double launch).
-    try {
-      await setProjectStatus(payload.projectId, 'launching', {
-        status: { eq: 'active' },
-      });
-    } catch (err: any) {
-      const msg = err?.message ?? '';
-      const errMsgs = Array.isArray(err?.errors)
-        ? err.errors.map((e: any) => e?.message ?? '').join(' ')
-        : '';
-      if (
-        msg.includes('ConditionalCheckFailed') ||
-        errMsgs.includes('ConditionalCheckFailed')
-      ) {
-        console.warn('Launch rejected: project is not in active status', {
-          projectId: payload.projectId,
+    if (payload.hidden) {
+      await assertCanLaunchHidden(event.identity, payload.projectId, executeGraphql);
+    } else {
+      // Only proceed if the project is currently `active` (blocks double launch).
+      try {
+        await setProjectStatus(payload.projectId, 'launching', {
+          status: { eq: 'active' },
         });
-        return {
-          statusCode: 200,
-          body: JSON.stringify({
-            message: 'Project is already launching or processing',
-          }),
-        };
+      } catch (err: any) {
+        const msg = err?.message ?? '';
+        const errMsgs = Array.isArray(err?.errors)
+          ? err.errors.map((e: any) => e?.message ?? '').join(' ')
+          : '';
+        if (
+          msg.includes('ConditionalCheckFailed') ||
+          errMsgs.includes('ConditionalCheckFailed')
+        ) {
+          console.warn('Launch rejected: project is not in active status', {
+            projectId: payload.projectId,
+          });
+          return {
+            statusCode: 200,
+            body: JSON.stringify({
+              message: 'Project is already launching or processing',
+            }),
+          };
+        }
+        throw err;
       }
-      throw err;
     }
 
     const result = await handleLaunch(
@@ -294,12 +310,25 @@ async function handleLaunch(
   launchedBy: string
 ) {
   const { projectId, annotationSetId, categoryId, categoryName } = payload;
+  const hidden = payload.hidden === true;
+  const setStatus = hidden ? async () => {} : setProjectStatus;
   const jobName = payload.queueName || categoryName || 'ChainLinker';
   const annotatedImageIds = new Set(payload.annotatedImageIds);
 
   if (annotatedImageIds.size === 0) {
-    await setProjectStatus(projectId, 'active');
+    await setStatus(projectId, 'active');
     return { jobId: null, transectCount: 0, message: 'No annotations found' };
+  }
+
+  // Concurrent launches can race to assign images to transects.
+  const surveyJobs = await openJobs(projectId);
+  if (surveyJobs.some((job) => job.status === 'launching')) {
+    await setStatus(projectId, 'active');
+    throw new Error('Another ChainLinker job is still launching on this survey');
+  }
+  if (surveyJobs.some((job) => isSameLabel(job, annotationSetId, categoryId))) {
+    await setStatus(projectId, 'active');
+    throw new Error('A ChainLinker job for this label is already running');
   }
 
   const images = await fetchAllProjectImages(projectId);
@@ -349,7 +378,7 @@ async function handleLaunch(
   }
 
   if (transectsWithAnnotations.size === 0) {
-    await setProjectStatus(projectId, 'active');
+    await setStatus(projectId, 'active');
     return {
       jobId: null,
       transectCount: 0,
@@ -387,7 +416,7 @@ async function handleLaunch(
   );
 
   if (workTransectIds.length === 0) {
-    await setProjectStatus(projectId, 'active');
+    await setStatus(projectId, 'active');
     return {
       jobId: null,
       transectCount: 0,
@@ -408,7 +437,7 @@ async function handleLaunch(
     }
     effectiveTransectIds = workTransectIds.filter((id) => allow.has(id));
     if (effectiveTransectIds.length === 0) {
-      await setProjectStatus(projectId, 'active');
+      await setStatus(projectId, 'active');
       return {
         jobId: null,
         transectCount: 0,
@@ -441,9 +470,28 @@ async function handleLaunch(
       totalTransects: transectCount,
       remainingTransects: transectCount,
       pendingImageUpdates,
+      hidden,
       group: organizationId,
     },
   });
+
+  // A concurrent launch may also have passed the checks, or finished after our image read.
+  const seenJobIds = new Set(surveyJobs.map((job) => job.id));
+  const [first] = (await openJobs(projectId))
+    .filter(
+      (job) =>
+        job.status === 'launching' ||
+        isSameLabel(job, annotationSetId, categoryId) ||
+        !seenJobIds.has(job.id)
+    )
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
+  if (first && first.id !== jobId) {
+    await executeGraphql(updateIndividualIdJobMutation, {
+      input: { id: jobId, status: 'cancelled' },
+    });
+    await setStatus(projectId, 'active');
+    throw new Error('Another ChainLinker job is already launching or running for this label');
+  }
 
   // The job id doubles as the Workflow Run id: ChainLinker has no Queue, and
   // the job is the durable thing a pair completion belongs to.
@@ -521,10 +569,8 @@ async function handleLaunch(
   // Nothing to wait for: no fanout pending AND tiles already fresh. Go active
   // now instead of waiting for the 5-minute reconciler tick.
   if (pendingImageUpdates === 0 && pretileResult.noWorkNeeded) {
-    await setProjectStatus(projectId, 'active');
-    await executeGraphql(updateIndividualIdJobMutation, {
-      input: { id: jobId, status: 'active' },
-    });
+    await setStatus(projectId, 'active');
+    await activateLaunchingJob(jobId, executeGraphql);
   }
 
   console.log('Individual ID job launched', {
@@ -535,6 +581,40 @@ async function handleLaunch(
   });
 
   return { jobId, transectCount, pendingImageUpdates };
+}
+
+type LabelJob = {
+  id: string;
+  annotationSetId: string;
+  categoryId: string;
+  status: string | null;
+  createdAt: string;
+};
+
+function isSameLabel(job: LabelJob, annotationSetId: string, categoryId: string) {
+  return job.annotationSetId === annotationSetId && job.categoryId === categoryId;
+}
+
+async function openJobs(projectId: string): Promise<LabelJob[]> {
+  type Page = {
+    individualIdJobsByProjectId?: {
+      items: LabelJob[];
+      nextToken?: string | null;
+    } | null;
+  };
+  const open: LabelJob[] = [];
+  let nextToken: string | null | undefined;
+  do {
+    const data: Page = await executeGraphql<Page>(individualIdJobsByProjectIdQuery, {
+      projectId,
+      nextToken,
+    });
+    for (const job of data.individualIdJobsByProjectId?.items ?? []) {
+      if (job.status === 'active' || job.status === 'launching') open.push(job);
+    }
+    nextToken = data.individualIdJobsByProjectId?.nextToken;
+  } while (nextToken);
+  return open;
 }
 
 async function createDetectedTransects(
@@ -764,6 +844,7 @@ function parsePayload(request: unknown): LaunchIndividualIdPayload {
     annotationSetId: parsed.annotationSetId,
     categoryId: parsed.categoryId,
     categoryName: parsed.categoryName,
+    hidden: parsed.hidden === true,
     queueName:
       typeof parsed.queueName === 'string'
         ? parsed.queueName.trim() || undefined
@@ -797,6 +878,7 @@ async function readPayloadFromS3(
     annotationSetId: parsed.annotationSetId,
     categoryId: parsed.categoryId,
     categoryName: parsed.categoryName,
+    hidden: parsed.hidden === true,
     queueName:
       typeof parsed.queueName === 'string'
         ? parsed.queueName.trim() || undefined

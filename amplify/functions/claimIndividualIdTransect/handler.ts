@@ -3,6 +3,7 @@ import { env } from '$amplify/env/claimIndividualIdTransect';
 import { Amplify } from 'aws-amplify';
 import { generateClient } from 'aws-amplify/data';
 import type { GraphQLResult } from '@aws-amplify/api-graphql';
+import { canClaimJob } from '../shared/individualIdJobStatus';
 
 Amplify.configure(
   {
@@ -42,6 +43,7 @@ const getIndividualIdJobQuery = /* GraphQL */ `
       annotationSetId
       categoryId
       status
+      hidden
     }
   }
 `;
@@ -78,6 +80,7 @@ type JobRow = {
   annotationSetId: string;
   categoryId: string;
   status: string | null;
+  hidden?: boolean | null;
 };
 
 type TransectRow = {
@@ -134,7 +137,7 @@ export const handler: ClaimIndividualIdTransectHandler = async (event) => {
       { id: jobId }
     );
     const job = jobData.getIndividualIdJob;
-    if (!job || job.status !== 'active') {
+    if (!job || !canClaimJob(job, event.identity)) {
       return { none: true, message: 'Job not available' };
     }
 

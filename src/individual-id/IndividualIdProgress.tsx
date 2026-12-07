@@ -12,8 +12,10 @@ import { GlobalContext } from '../Context';
  */
 export default function IndividualIdProgress({
   projectId,
+  jobId,
 }: {
   projectId: string;
+  jobId?: string;
 }) {
   const { client } = useContext(GlobalContext)!;
   const [loading, setLoading] = useState(true);
@@ -41,7 +43,9 @@ export default function IndividualIdProgress({
             ],
           },
         );
-        const jobs = data || [];
+        const jobs = (data || []).filter(
+          (j: { id: string }) => !jobId || j.id === jobId,
+        );
         const job =
           jobs.find((j: any) => j.status === 'active') ??
           jobs.find((j: any) => j.status === 'launching') ??
@@ -68,7 +72,7 @@ export default function IndividualIdProgress({
       cancelled = true;
       clearInterval(interval);
     };
-  }, [projectId, client]);
+  }, [projectId, jobId, client]);
 
   if (loading && !stats) return <Spinner />;
   if (!stats || stats.total <= 0) {

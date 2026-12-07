@@ -18,6 +18,8 @@ import { randomUUID } from 'crypto';
 import pLimit from 'p-limit';
 import { enqueuePretile } from '../shared/enqueuePretile';
 import { createShadowWorkflowRun, workflowLaunchUserId } from '../workflowStats/runWriter';
+import { findQueue, findVisibleQueue } from '../shared/findVisibleQueue';
+import { assertCanLaunchHidden } from '../shared/adminOnlyLaunch';
 
 // Inline minimal mutations – return key fields + `group` to avoid nested-resolver
 // auth failures while still enabling subscription delivery via groupDefinedIn('group').
@@ -42,14 +44,6 @@ const updateProjectMembershipsMutation = /* GraphQL */ `
 const getProjectOrganizationId = /* GraphQL */ `
   query GetProject($id: ID!) {
     getProject(id: $id) { organizationId }
-  }
-`;
-
-const queuesByProjectIdQuery = /* GraphQL */ `
-  query QueuesByProjectId($projectId: ID!, $limit: Int) {
-    queuesByProjectId(projectId: $projectId, limit: $limit) {
-      items { id }
-    }
   }
 `;
 
@@ -196,28 +190,32 @@ export const handler: LaunchQCReviewHandler = async (event) => {
 
     authorizeRequest(event.identity, organizationId);
 
-    // Conditional update: only proceed if the project is currently 'active'.
-    try {
-      await setProjectStatus(payload.projectId, 'launching', {
-        status: { eq: 'active' },
-      });
-    } catch (err: any) {
-      const msg = err?.message ?? '';
-      const errMsgs = Array.isArray(err?.errors)
-        ? err.errors.map((e: any) => e?.message ?? '').join(' ')
-        : '';
-      if (msg.includes('ConditionalCheckFailed') || errMsgs.includes('ConditionalCheckFailed')) {
-        console.warn('Launch rejected: project is not in active status', {
-          projectId: payload.projectId,
+    if (payload.hidden) {
+      await assertCanLaunchHidden(event.identity, payload.projectId, executeGraphql);
+    } else {
+      // Conditional update: only proceed if the project is currently 'active'.
+      try {
+        await setProjectStatus(payload.projectId, 'launching', {
+          status: { eq: 'active' },
         });
-        return {
-          statusCode: 200,
-          body: JSON.stringify({
-            message: 'Project is already launching or processing',
-          }),
-        };
+      } catch (err: any) {
+        const msg = err?.message ?? '';
+        const errMsgs = Array.isArray(err?.errors)
+          ? err.errors.map((e: any) => e?.message ?? '').join(' ')
+          : '';
+        if (msg.includes('ConditionalCheckFailed') || errMsgs.includes('ConditionalCheckFailed')) {
+          console.warn('Launch rejected: project is not in active status', {
+            projectId: payload.projectId,
+          });
+          return {
+            statusCode: 200,
+            body: JSON.stringify({
+              message: 'Project is already launching or processing',
+            }),
+          };
+        }
+        throw err;
       }
-      throw err;
     }
 
     const result = await handleLaunch(payload, organizationId, workflowLaunchUserId(event.identity));
@@ -259,6 +257,18 @@ async function handleLaunch(payload: LaunchQCReviewPayload, organizationId: stri
     hidden,
     annotatorUserIds,
   } = payload;
+  const setStatus = hidden ? async () => {} : setProjectStatus;
+
+  // Hidden and team review jobs on one set would review the same annotations.
+  const sameSetReview = await findQueue(
+    projectId,
+    executeGraphql,
+    (queue) => queue.tag === 'qc-review' && queue.annotationSetId === annotationSetId
+  );
+  if (sameSetReview) {
+    await setStatus(projectId, 'active');
+    throw new Error('A review job is already running on this annotation set');
+  }
 
   // 1. Fetch all annotations for the given categoryId, filtered to this annotationSet.
   console.log('Fetching annotations for category', { categoryId, annotationSetId });
@@ -281,7 +291,7 @@ async function handleLaunch(payload: LaunchQCReviewPayload, organizationId: stri
   console.log('Excluded already-reviewed', { remaining: candidates.length });
 
   if (candidates.length === 0) {
-    await setProjectStatus(projectId, 'active');
+    await setStatus(projectId, 'active');
     return {
       queueId: null,
       sampleCount: 0,
@@ -327,7 +337,7 @@ async function handleLaunch(payload: LaunchQCReviewPayload, organizationId: stri
   console.log('Wrote QC manifest to S3', { manifestKey, itemCount: sampled.length });
 
   // 6. Guard: prevent duplicate queues for the same project.
-  const existingQueue = await findExistingQueue(projectId);
+  const existingQueue = hidden ? null : await findExistingQueue(projectId);
   if (existingQueue) {
     console.warn('Duplicate queue launch blocked', {
       projectId,
@@ -342,6 +352,31 @@ async function handleLaunch(payload: LaunchQCReviewPayload, organizationId: stri
       }),
     };
   }
+
+  const imageIds = Array.from(new Set(sampled.map((a) => a.imageId)));
+  if (!env.PRETILE_QUEUE_URL) {
+    throw new Error('PRETILE_QUEUE_URL not set');
+  }
+  if (!env.REFRESH_TILES_QUEUE_URL) {
+    throw new Error('REFRESH_TILES_QUEUE_URL not set');
+  }
+  const pretileQueueUrl = env.PRETILE_QUEUE_URL;
+  const refreshQueueUrl = env.REFRESH_TILES_QUEUE_URL;
+  const pretile = () =>
+    enqueuePretile({
+      projectId,
+      annotationSetId,
+      workflow: 'qc-review',
+      imageIds,
+      executeGraphql,
+      outputsBucket: bucketName,
+      queueUrl: pretileQueueUrl,
+      refreshQueueUrl,
+      sqsClient,
+      s3Client,
+      skipProjectStamp: hidden,
+    });
+  const hiddenPretile = hidden ? await pretile() : null;
 
   // 7. Create the SQS queue and Queue record.
   // `name` carries the category name (displayed as the heading on Jobs page).
@@ -360,6 +395,7 @@ async function handleLaunch(payload: LaunchQCReviewPayload, organizationId: stri
       launchedCount: sampled.length,
       manifestKey,
       items: sampled.map((a) => ({ annotationId: a.id, imageId: a.imageId })),
+      pretileManifestS3Key: hiddenPretile?.manifestKey ?? null,
     }
   );
 
@@ -378,31 +414,8 @@ async function handleLaunch(payload: LaunchQCReviewPayload, organizationId: stri
   // 7. Enqueue SQS messages.
   await enqueueAnnotations(queue.url, queue.id, sampled);
 
-  // 8. Pre-tile every image in this launch. Project stays `launching` until
-  // the reconciler clears the manifest.
-  const imageIds = Array.from(new Set(sampled.map((a) => a.imageId)));
-  if (!env.PRETILE_QUEUE_URL) {
-    throw new Error('PRETILE_QUEUE_URL not set');
-  }
-  if (!env.REFRESH_TILES_QUEUE_URL) {
-    throw new Error('REFRESH_TILES_QUEUE_URL not set');
-  }
-  const pretileResult = await enqueuePretile({
-    projectId,
-    annotationSetId,
-    workflow: 'qc-review',
-    imageIds,
-    executeGraphql,
-    outputsBucket: bucketName,
-    queueUrl: env.PRETILE_QUEUE_URL,
-    refreshQueueUrl: env.REFRESH_TILES_QUEUE_URL,
-    sqsClient,
-    s3Client,
-  });
-
-  // When every image was already fresh, enqueuePretile wrote no manifest, so
-  // the reconciler will never flip this project to 'active'. Do it here.
-  if (pretileResult.noWorkNeeded) {
+  if (!hidden && (await pretile()).noWorkNeeded) {
+    // No manifest was written, so the reconciler won't reset the status.
     await setProjectStatus(projectId, 'active');
   }
 
@@ -470,6 +483,7 @@ async function createQueue(
     launchedCount: number;
     manifestKey: string;
     items: Array<{ annotationId: string; imageId: string }>;
+    pretileManifestS3Key: string | null;
   }
 ) {
   const queueId = randomUUID();
@@ -530,6 +544,7 @@ async function createQueue(
       launchedCount: trackingParams.launchedCount,
       observedCount: 0,
       locationManifestS3Key: trackingParams.manifestKey,
+      pretileManifestS3Key: trackingParams.pretileManifestS3Key,
       requeuesCompleted: 0,
       group: organizationId,
     },
@@ -543,20 +558,10 @@ async function createQueue(
   return { id: createdQueue.id, url: queueUrl };
 }
 
-// Check if any queue already exists for this project.
 async function findExistingQueue(
   projectId: string
 ): Promise<{ id: string } | null> {
-  const data = await executeGraphql<{
-    queuesByProjectId?: {
-      items: Array<{ id: string }>;
-    };
-  }>(queuesByProjectIdQuery, {
-    projectId,
-    limit: 1,
-  });
-  const first = data.queuesByProjectId?.items?.[0];
-  return first ? { id: first.id } : null;
+  return findVisibleQueue(projectId, executeGraphql);
 }
 
 // ── SQS enqueueing ──

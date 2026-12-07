@@ -28,6 +28,7 @@ import {
   LaunchSummary,
   SettingRow,
 } from './launchParts';
+import { parseLaunchResponse } from './launchResponse';
 import { LoadingProgressCard } from './LoadingProgressCard';
 
 // AppSync rejects very large mutation arguments; above this the payload is
@@ -99,10 +100,12 @@ export default function IndividualId({
   launching,
   setLaunchDisabled,
   setIndividualIdLaunchHandler,
+  hidden = false,
 }: {
   project: Schema['Project']['type'];
   annotationSet: Schema['AnnotationSet']['type'];
   launching: boolean;
+  hidden?: boolean;
   setLaunchDisabled: React.Dispatch<React.SetStateAction<boolean>>;
   setIndividualIdLaunchHandler: React.Dispatch<
     React.SetStateAction<LaunchHandler | null>
@@ -374,6 +377,7 @@ export default function IndividualId({
           categoryName,
           queueName: jobNameRef.current.trim() || undefined,
           annotatedImageIds: selectedImageIdsRef.current,
+          ...(hidden ? { hidden: true } : {}),
         };
         Object.assign(
           payload,
@@ -392,7 +396,7 @@ export default function IndividualId({
         await logAdminAction(
           client,
           user.userId,
-          `Launched ChainLinker for label "${categoryName ?? categoryId}" in annotation set "${annotationSet.name}"`,
+          `Launched ${hidden ? 'admin-only ' : ''}ChainLinker for label "${categoryName ?? categoryId}" in annotation set "${annotationSet.name}"`,
           project.id,
           (project as any).organizationId,
         ).catch(console.error);
@@ -406,6 +410,7 @@ export default function IndividualId({
     annotationSet.name,
     categories,
     client,
+    hidden,
     project.id,
     setIndividualIdLaunchHandler,
     user.userId,
@@ -605,10 +610,11 @@ async function sendLaunchIndividualIdRequest(
   }
 
   try {
-    await (client as any).mutations.launchIndividualId(
+    const result = await (client as any).mutations.launchIndividualId(
       { request: requestPayload },
       { retry: false },
     );
+    parseLaunchResponse(result, 'ChainLinker launch failed');
   } catch (error: any) {
     if (shouldIgnoreLaunchError(error)) {
       console.warn('Ignoring launch lambda timeout response', error);

@@ -148,6 +148,7 @@ const queuesByProjectIdQuery = /* GraphQL */ `
         id
         name
         annotationSetId
+        hidden
       }
       nextToken
     }
@@ -1018,6 +1019,7 @@ async function projectQueues(projectId: string) {
     id: string;
     name?: string | null;
     annotationSetId?: string | null;
+    hidden?: boolean | null;
   }[] = [];
   let nextToken: string | null | undefined;
   do {
@@ -1034,7 +1036,7 @@ async function projectQueues(projectId: string) {
     queues.push(...(data.queuesByProjectId?.items ?? []));
     nextToken = data.queuesByProjectId?.nextToken;
   } while (nextToken);
-  return queues;
+  return queues.filter((queue) => !queue.hidden);
 }
 
 async function setProjectStatus(

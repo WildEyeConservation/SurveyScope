@@ -30,10 +30,12 @@ export default function HerdLinker({
   launching,
   setLaunchDisabled,
   setHerdLinkerLaunchHandler,
+  hidden = false,
 }: {
   project: Schema['Project']['type'];
   annotationSet: Schema['AnnotationSet']['type'];
   launching: boolean;
+  hidden?: boolean;
   setLaunchDisabled: React.Dispatch<React.SetStateAction<boolean>>;
   setHerdLinkerLaunchHandler: React.Dispatch<
     React.SetStateAction<LaunchHandler | null>
@@ -137,13 +139,14 @@ export default function HerdLinker({
             categoryId: category.id,
             name: category.name,
             candidates,
+            hidden,
           },
           onProgress,
         );
         await logAdminAction(
           client,
           user.userId,
-          `Launched Herd Linker for label "${category.name}" in annotation set "${annotationSet.name}"`,
+          `Launched ${hidden ? 'admin-only ' : ''}Herd Linker for label "${category.name}" in annotation set "${annotationSet.name}"`,
           project.id,
           project.organizationId,
         ).catch(console.error);
@@ -156,6 +159,7 @@ export default function HerdLinker({
     project.organizationId,
     annotationSet.id,
     annotationSet.name,
+    hidden,
     user.userId,
     setHerdLinkerLaunchHandler,
   ]);

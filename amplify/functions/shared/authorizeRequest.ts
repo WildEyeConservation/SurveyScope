@@ -12,13 +12,17 @@ export function authorizeRequest(
   throw new Error('Unauthorized: user does not belong to the project organization');
 }
 
+export function isSysadmin(
+  identity: { sub?: string; groups?: string[] | null } | null | undefined
+): boolean {
+  if (!identity?.sub) return true;
+  return (identity.groups ?? []).includes('sysadmin');
+}
+
 export function assertSysadmin(
   identity: { sub?: string; groups?: string[] | null } | null | undefined
 ): void {
-  if (!identity?.sub) return;
-
-  const groups = identity.groups ?? [];
-  if (groups.includes('sysadmin')) return;
+  if (isSysadmin(identity)) return;
 
   throw new Error('Unauthorized: sysadmin role required');
 }

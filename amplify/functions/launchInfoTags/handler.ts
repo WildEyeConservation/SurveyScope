@@ -19,6 +19,7 @@ import {
   parsePayload,
   type LaunchInfoTagsPayload,
 } from './validation';
+import { findVisibleQueue } from '../shared/findVisibleQueue';
 
 const createQueueMutation = /* GraphQL */ `
   mutation CreateQueue($input: CreateQueueInput!) {
@@ -53,14 +54,6 @@ const getAnnotationSetProjectId = /* GraphQL */ `
 const getCategoryOwnership = /* GraphQL */ `
   query GetCategory($id: ID!) {
     getCategory(id: $id) { id projectId annotationSetId }
-  }
-`;
-
-const queuesByProjectIdQuery = /* GraphQL */ `
-  query QueuesByProjectId($projectId: ID!, $limit: Int) {
-    queuesByProjectId(projectId: $projectId, limit: $limit) {
-      items { id }
-    }
   }
 `;
 
@@ -434,7 +427,8 @@ async function createQueue(
       projectId,
       batchSize,
       zoom,
-      hidden: options.hidden,
+      // Hidden queues skip the one-job guard, so only admin launchers make them.
+      hidden: false,
       tag: 'info-tags',
       approximateSize: tracking.launchedCount,
       updatedAt: timestamp,
@@ -454,11 +448,10 @@ async function createQueue(
   return { id: queueData.createQueue.id, url: result.QueueUrl };
 }
 
-async function findExistingQueue(projectId: string) {
-  const data = await executeGraphql<{
-    queuesByProjectId?: { items: Array<{ id: string }> };
-  }>(queuesByProjectIdQuery, { projectId, limit: 1 });
-  return data.queuesByProjectId?.items?.[0] ?? null;
+async function findExistingQueue(
+  projectId: string
+): Promise<{ id: string } | null> {
+  return findVisibleQueue(projectId, executeGraphql);
 }
 
 async function assertPayloadOwnership(payload: LaunchInfoTagsPayload) {
