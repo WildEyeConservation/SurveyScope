@@ -5,6 +5,8 @@ import { useQueryClient } from '@tanstack/react-query';
 import { useContext, useEffect, useState } from 'react';
 import { GlobalContext } from '../Context';
 import { Footer } from '../Modal';
+import FlightSummary from './FlightSummary';
+import type { CameraSpec, FlightImage } from './flightSummary';
 import { useSurveyImages } from './surveyImages';
 import SurveyStructure, { Camera, SectionTitle } from './SurveyStructure';
 
@@ -18,6 +20,8 @@ export default function EditInformation({ projectId }: { projectId: string }) {
   const [structureFetching, setStructureFetching] = useState(false);
   const [structure, setStructure] = useState<Camera[]>([]);
   const [loadedCount, setLoadedCount] = useState(0);
+  const [flightImages, setFlightImages] = useState<FlightImage[]>([]);
+  const [cameraSpecs, setCameraSpecs] = useState<CameraSpec[]>([]);
   const [disabled, setDisabled] = useState(false);
 
   const queryClient = useQueryClient();
@@ -156,6 +160,16 @@ export default function EditInformation({ projectId }: { projectId: string }) {
         });
 
         setStructure(nextStructure);
+        setFlightImages(images);
+        setCameraSpecs(
+          cameras.map((camera) => ({
+            id: camera.id,
+            name: camera.name,
+            focalLengthMm: camera.focalLengthMm,
+            sensorWidthMm: camera.sensorWidthMm,
+            tiltDegrees: camera.tiltDegrees,
+          })),
+        );
       } finally {
         if (!signal.aborted) setStructureFetching(false);
       }
@@ -197,6 +211,12 @@ export default function EditInformation({ projectId }: { projectId: string }) {
             }}
           />
         </div>
+        <FlightSummary
+          images={flightImages}
+          cameras={cameraSpecs}
+          loading={structureFetching}
+          projectName={newProjectName}
+        />
         <SurveyStructure
           cameras={structure}
           projectName={newProjectName}
