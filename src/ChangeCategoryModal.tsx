@@ -22,7 +22,9 @@ import type { CategoryType } from './schemaTypes';
 interface ChangeCategoryModalProps {
   show: boolean;
   onClose: () => void;
-  categories: CategoryType[];
+  categories: (Pick<CategoryType, 'id' | 'name'> & {
+    color?: string | null;
+  })[];
   currentCategoryId?: string;
   onSelectCategory: (categoryId: string) => void;
   /**

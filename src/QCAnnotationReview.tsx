@@ -31,6 +31,11 @@ import { QC_REVIEW_SOURCE } from '../shared/qcReviewSample';
 import { applyActiveMarkerStyle } from './activeMarkerStyle';
 import type { Schema } from './amplify/client-schema';
 import { isMarkedOutside, outsideBoundaryFields } from './annotationBoundary';
+import {
+  ContextMenuOverlay,
+  type MenuState,
+} from './annotator/AnnotatorOverlays';
+import ChangeCategoryModal from './ChangeCategoryModal';
 import { GlobalContext, UserContext } from './Context';
 import {
   ensureFalsePositiveCategory,
@@ -65,6 +70,7 @@ export type AddedAnnotation = {
   x: number;
   y: number;
   categoryId: string;
+  obscured?: boolean;
   // Kept so stale snapshots on other cards stay hidden.
   removed?: boolean;
 };
@@ -236,6 +242,10 @@ export default function QCAnnotationReview({
     addModeRef.current = addMode;
   }, [addMode]);
   const lastAddRef = useRef(0);
+  const [menu, setMenu] = useState<MenuState | null>(null);
+  const [relabelTarget, setRelabelTarget] = useState<AddedAnnotation | null>(
+    null,
+  );
   const { status: overlapStatus, insidePreviousImage } = useInsidePreviousImage(
     annotation.imageId,
     addMode && visible,
@@ -1168,19 +1178,20 @@ export default function QCAnnotationReview({
     startWaiting,
   ]);
 
+  const flagQueue = useCallback(async () => {
+    const flagged = await client.models.Queue.update({
+      id: queueId,
+      topUpCheckedCount: -1 - Math.floor(Math.random() * 2 ** 30),
+    });
+    if (!flagged.data) {
+      console.error('Failed to flag queue for top-up', flagged.errors);
+    }
+  }, [client, queueId]);
+
   const addAnnotation = useCallback(
     async (x: number, y: number) => {
       if (!projectId || overlapStatus !== 'ready') return;
       // Flag before the save (cleanup keeps the queue) and after it (redo a check that ran during the save).
-      const flagQueue = async () => {
-        const flagged = await client.models.Queue.update({
-          id: queueId,
-          topUpCheckedCount: -1 - Math.floor(Math.random() * 2 ** 30),
-        });
-        if (!flagged.data) {
-          console.error('Failed to flag queue for top-up', flagged.errors);
-        }
-      };
       const id = crypto.randomUUID();
       setAdded((prev) => [...prev, { id, x, y, categoryId: addCategoryId }]);
       await flagQueue();
@@ -1208,7 +1219,7 @@ export default function QCAnnotationReview({
       client,
       projectId,
       group,
-      queueId,
+      flagQueue,
       annotation.annotationSetId,
       annotation.imageId,
       addCategoryId,
@@ -1236,6 +1247,61 @@ export default function QCAnnotationReview({
     [client, setAdded],
   );
 
+  const updateAdded = useCallback(
+    async (row: AddedAnnotation, changes: Partial<AddedAnnotation>) => {
+      const apply = (values: Partial<AddedAnnotation>) =>
+        setAdded((prev) =>
+          prev.map((a) => (a.id === row.id ? { ...a, ...values } : a)),
+        );
+      apply(changes);
+      const { data, errors } = await client.models.Annotation.update({
+        id: row.id,
+        ...(changes.categoryId ? { categoryId: changes.categoryId } : {}),
+        ...('obscured' in changes ? { obscured: changes.obscured } : {}),
+      });
+      if (!data) {
+        apply({ categoryId: row.categoryId, obscured: row.obscured });
+        console.error('Failed to update annotation', errors);
+        return;
+      }
+      // A new label can change the sample's pool.
+      if (changes.categoryId) await flagQueue();
+    },
+    [client, setAdded, flagQueue],
+  );
+
+  useEffect(() => {
+    if (!visible) setMenu(null);
+  }, [visible]);
+
+  useEffect(() => {
+    if (!map || !visible) return;
+    const onContextMenu = (e: maplibregl.MapMouseEvent) => {
+      const row = shown.find((a) => {
+        const p = map.project(px2lngLat(a.x, a.y));
+        return Math.hypot(p.x - e.point.x, p.y - e.point.y) <= 8;
+      });
+      if (!row) return;
+      e.preventDefault();
+      setMenu({
+        x: e.point.x,
+        y: e.point.y,
+        items: [
+          { text: 'Delete', callback: () => void removeAnnotation(row) },
+          {
+            text: row.obscured ? 'Mark as visible' : 'Mark as obscured',
+            callback: () => void updateAdded(row, { obscured: !row.obscured }),
+          },
+          { text: 'Change Label', callback: () => setRelabelTarget(row) },
+        ],
+      });
+    };
+    map.on('contextmenu', onContextMenu);
+    return () => {
+      map.off('contextmenu', onContextMenu);
+    };
+  }, [map, visible, shown, px2lngLat, removeAnnotation, updateAdded]);
+
   useEffect(() => {
     if (!map || !scale || !image || !visible || !addMode) return;
     map.getCanvas().style.cursor = 'crosshair';
@@ -1243,14 +1309,11 @@ export default function QCAnnotationReview({
     const onClick = (e: maplibregl.MapMouseEvent) => {
       const target = e.originalEvent.target as HTMLElement | null;
       if (target?.closest('.maplibregl-marker')) return;
-      const nearby = shown.find((a) => {
+      const onAdded = shown.some((a) => {
         const p = map.project(px2lngLat(a.x, a.y));
         return Math.hypot(p.x - e.point.x, p.y - e.point.y) <= 8;
       });
-      if (nearby) {
-        void removeAnnotation(nearby);
-        return;
-      }
+      if (onAdded) return;
       const onExisting = map.queryRenderedFeatures(e.point, {
         layers: [LAYER_OTHER_ANNOTATIONS],
       });
@@ -1269,21 +1332,11 @@ export default function QCAnnotationReview({
       map.getCanvas().style.cursor = '';
       map.doubleClickZoom.enable();
     };
-  }, [
-    map,
-    scale,
-    image,
-    visible,
-    addMode,
-    shown,
-    px2lngLat,
-    addAnnotation,
-    removeAnnotation,
-  ]);
+  }, [map, scale, image, visible, addMode, shown, px2lngLat, addAnnotation]);
 
   // ── Hotkey handling ──
   useEffect(() => {
-    if (!visible) return;
+    if (!visible || relabelTarget) return;
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if (
@@ -1353,6 +1406,7 @@ export default function QCAnnotationReview({
     prev,
     addMode,
     setAddCategoryId,
+    relabelTarget,
   ]);
 
   // ── Render ──
@@ -1484,6 +1538,17 @@ export default function QCAnnotationReview({
               </div>
             </div>
           )}
+          <ContextMenuOverlay menu={menu} onClose={() => setMenu(null)} />
+          <ChangeCategoryModal
+            show={relabelTarget !== null}
+            onClose={() => setRelabelTarget(null)}
+            categories={legendCategories}
+            currentCategoryId={relabelTarget?.categoryId}
+            onSelectCategory={(categoryId: string) => {
+              if (relabelTarget)
+                void updateAdded(relabelTarget, { categoryId });
+            }}
+          />
         </div>
 
         {/* Collapsible side legend */}
@@ -1557,7 +1622,7 @@ export default function QCAnnotationReview({
                   style={{ fontSize: '14px' }}
                 >
                   {addMode
-                    ? 'Press a shortcut key to choose the label to add'
+                    ? 'Press a shortcut key to choose the label to add. Right-click a yellow point to edit or delete it'
                     : 'Press a shortcut key to approve or fix'}
                 </span>
               </CardHeader>
