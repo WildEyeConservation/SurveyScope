@@ -1,6 +1,6 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
-import { isConditionFailure } from './conditionFailure.ts';
+import { isConditionFailure } from './conditionFailure';
 
 test('detects a rejected AppSync response', () => {
   assert.ok(
