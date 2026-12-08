@@ -494,6 +494,7 @@ export type Queue = {
   locationManifestS3Key?: string | null,
   emptyQueueTimestamp?: string | null,
   requeuesCompleted?: number | null,
+  topUpCheckedCount?: number | null,
   lastObservationAt?: string | null,
 };
 

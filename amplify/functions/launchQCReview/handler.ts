@@ -162,6 +162,7 @@ type QCManifest = {
   annotatorUserIds?: string[];
   samplePercent: number;
   poolSize: number;
+  launchedAt: string;
   items: Array<{ annotationId: string; imageId: string }>;
 };
 
@@ -316,6 +317,7 @@ async function handleLaunch(payload: LaunchQCReviewPayload, organizationId: stri
     annotatorUserIds,
     samplePercent,
     poolSize: candidates.length,
+    launchedAt: new Date().toISOString(),
     items: sampled.map((a) => ({ annotationId: a.id, imageId: a.imageId })),
   };
 
@@ -546,6 +548,7 @@ async function createQueue(
       locationManifestS3Key: trackingParams.manifestKey,
       pretileManifestS3Key: trackingParams.pretileManifestS3Key,
       requeuesCompleted: 0,
+      topUpCheckedCount: trackingParams.launchedCount,
       group: organizationId,
     },
   });

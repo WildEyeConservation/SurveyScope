@@ -14,6 +14,7 @@ import { SQSClient } from "@aws-sdk/client-sqs";
 import { S3Client, DeleteObjectCommand } from "@aws-sdk/client-s3";
 import { LambdaClient, InvokeCommand } from "@aws-sdk/client-lambda";
 import { finishShadowWorkflowRun } from "../workflowStats/runWriter";
+import { isConditionFailure } from "../shared/conditionFailure";
 
 // Inline minimal mutations – return key fields + `group` to avoid nested-resolver
 // auth failures while still enabling subscription delivery via groupDefinedIn('group').
@@ -26,6 +27,12 @@ const updateQueue = /* GraphQL */ `
 const deleteQueue = /* GraphQL */ `
   mutation DeleteQueue($input: DeleteQueueInput!) {
     deleteQueue(input: $input) { id group }
+  }
+`;
+
+const deleteQueueIfUnchanged = /* GraphQL */ `
+  mutation DeleteQueue($input: DeleteQueueInput!, $condition: ModelQueueConditionInput) {
+    deleteQueue(input: $input, condition: $condition) { id group }
   }
 `;
 
@@ -132,7 +139,7 @@ export const handler: Handler = async (event, context) => {
 
       const params: GetQueueAttributesCommandInput = {
         QueueUrl: queue.url,
-        AttributeNames: ["ApproximateNumberOfMessages"],
+        AttributeNames: ["ApproximateNumberOfMessages", "ApproximateNumberOfMessagesNotVisible"],
       };
 
       const sqsClient = new SQSClient({
@@ -149,10 +156,13 @@ export const handler: Handler = async (event, context) => {
       );
 
       const sqsMessageCount = parseInt(result.Attributes?.ApproximateNumberOfMessages ?? "0");
+      const inFlightCount = parseInt(result.Attributes?.ApproximateNumberOfMessagesNotVisible ?? "0");
+      const isQCReview = queue.tag === 'qc-review';
 
       if (
         (!queue.approximateSize || queue.approximateSize === 0) &&
-        sqsMessageCount === 0
+        sqsMessageCount === 0 &&
+        (!isQCReview || inFlightCount === 0)
       ) {
         // Queue is empty - check if it might need requeuing
         const hasTrackingFields = queue.launchedCount != null && queue.launchedCount > 0;
@@ -196,6 +206,45 @@ export const handler: Handler = async (event, context) => {
           continue;
         }
 
+        // Wait for the sample check before deleting the queue.
+        if (
+          isQCReview &&
+          queue.locationManifestS3Key &&
+          hasTrackingFields &&
+          queue.topUpCheckedCount !== queue.launchedCount
+        ) {
+          await client.graphql({
+            query: updateQueue,
+            variables: { input: { id: queue.id, approximateSize: 0 } },
+          });
+          continue;
+        }
+
+        // A reviewer addition after the scan must keep the queue for its top-up.
+        if (isQCReview) {
+          try {
+            await client.graphql({
+              query: deleteQueueIfUnchanged,
+              variables: {
+                input: { id: queue.id },
+                condition: {
+                  launchedCount:
+                    queue.launchedCount == null
+                      ? { attributeExists: false }
+                      : { eq: queue.launchedCount },
+                  topUpCheckedCount:
+                    queue.topUpCheckedCount == null
+                      ? { attributeExists: false }
+                      : { eq: queue.topUpCheckedCount },
+                },
+              },
+            });
+          } catch (err) {
+            if (isConditionFailure(err)) continue;
+            throw err;
+          }
+        }
+
         // Queue should be deleted (no tracking, counts match, or requeue limit reached)
         // Fetch project name for logging
         let projectName = "Unknown";
@@ -235,14 +284,16 @@ export const handler: Handler = async (event, context) => {
         // They persist until the user explicitly resets via the UI, enabling
         // cumulative sampling across multiple launches.
 
-        await client.graphql({
-          query: deleteQueue,
-          variables: {
-            input: {
-              id: queue.id,
+        if (!isQCReview) {
+          await client.graphql({
+            query: deleteQueue,
+            variables: {
+              input: {
+                id: queue.id,
+              },
             },
-          },
-        });
+          });
+        }
 
         await sqsClient.send(new DeleteQueueCommand({ QueueUrl: queue.url }));
 

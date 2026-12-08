@@ -5,11 +5,10 @@ import { NativeSelect } from '@/components/ui/native-select';
 import { useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { DataClient } from '../../amplify/shared/data-schema.generated';
 import { Schema } from '../amplify/client-schema';
-import { useUsers } from '../apiInterface';
 import { GlobalContext, UserContext } from '../Context';
 import { ensureFalsePositiveCategory } from '../falsePositiveCategory';
 import { loadRows } from '../rowChunks';
-import { extractUserIdFromOwner } from '../sightingQueries';
+import { useOwnerName } from '../useOwnerName';
 import { fetchAllPaginatedResults } from '../utils';
 import { logAdminAction } from '../utils/adminActionLogger';
 import { plural, useLaunchLabel } from './launchLabel';
@@ -97,19 +96,7 @@ export default function QCReview({
     [],
   );
 
-  const { users } = useUsers();
-  const ownerName = useMemo(() => {
-    const byId = new Map<string, string>();
-    for (const u of users) byId.set(u.id, u.name || u.email || u.id);
-    // Owners are sub::username; listUsers ids can match either part.
-    return (owner: string) =>
-      owner
-        .split('::')
-        .map((part) => byId.get(part))
-        .find(Boolean) ??
-      extractUserIdFromOwner(owner) ??
-      owner;
-  }, [users]);
+  const ownerName = useOwnerName();
 
   // Categories that have annotations, with completion status
   const availableCategories = useMemo(() => {

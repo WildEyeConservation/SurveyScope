@@ -14,6 +14,8 @@ import 'maplibre-gl/dist/maplibre-gl.css';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { Label } from '@/components/ui/label';
+import { Switch } from '@/components/ui/switch';
 import {
   ChevronLeft,
   ChevronRight,
@@ -25,6 +27,7 @@ import {
   isAnnotationOnEffort,
   OUTSIDE_SURVEY_AREA,
 } from '../shared/boundaryStatus';
+import { QC_REVIEW_SOURCE } from '../shared/qcReviewSample';
 import { applyActiveMarkerStyle } from './activeMarkerStyle';
 import type { Schema } from './amplify/client-schema';
 import { isMarkedOutside, outsideBoundaryFields } from './annotationBoundary';
@@ -43,6 +46,7 @@ import { reviewWorkflowTask } from './reviewWorkflowTask';
 import { LabelPeek } from './species-notebook';
 import { getTileBlob, imageTileContext } from './StorageLayer';
 import { DEFAULT_ZOOM_OFFSET } from './survey/zoomPreview';
+import { useInsidePreviousImage } from './useInsidePreviousImage';
 import { findShortcutMatch, formatShortcutKey } from './utils/hotkeys';
 
 // ── Constants ──
@@ -52,6 +56,18 @@ const SOURCE_MARKER = 'qc-marker';
 const LAYER_MARKER_LABEL = 'qc-marker-label';
 const SOURCE_OTHER_ANNOTATIONS = 'qc-other-annotations';
 const LAYER_OTHER_ANNOTATIONS = 'qc-other-annotations-circles';
+const SOURCE_ADDED = 'qc-added';
+const LAYER_ADDED = 'qc-added-circles';
+const LAYER_ADDED_LABEL = 'qc-added-labels';
+
+export type AddedAnnotation = {
+  id: string;
+  x: number;
+  y: number;
+  categoryId: string;
+  // Kept so stale snapshots on other cards stay hidden.
+  removed?: boolean;
+};
 
 type CategoryOption = {
   id: string;
@@ -88,6 +104,16 @@ type QCReviewProps = {
   adminMemberships?: { projectId: string; queueId: string }[];
   legendCollapsed: boolean;
   setLegendCollapsed: (collapsed: boolean) => void;
+  ownerName: (owner: string) => string;
+  addMode: boolean;
+  setAddMode: (addMode: boolean) => void;
+  addCategoryId: string | null;
+  setAddCategoryId: (categoryId: string) => void;
+  // Shared by imageId so every buffered task on an image shows them.
+  addedByImage: Record<string, AddedAnnotation[]>;
+  setAddedByImage: React.Dispatch<
+    React.SetStateAction<Record<string, AddedAnnotation[]>>
+  >;
   // Preloaded tasks may miss recent reviews.
   ownReviews: Record<string, string>;
   recordOwnReview: (annotationId: string, reviewCatId: string) => void;
@@ -110,6 +136,13 @@ export default function QCAnnotationReview({
   adminMemberships,
   legendCollapsed,
   setLegendCollapsed,
+  ownerName,
+  addMode,
+  setAddMode,
+  addCategoryId: chosenAddCategoryId,
+  setAddCategoryId,
+  addedByImage,
+  setAddedByImage,
   ownReviews,
   recordOwnReview,
 }: QCReviewProps) {
@@ -154,6 +187,7 @@ export default function QCAnnotationReview({
       categoryId: string;
       reviewCatId: string | null;
       reviewed: boolean;
+      owner: string | null;
       outsideBoundary: boolean;
       infoTags: string[];
     }>
@@ -181,6 +215,31 @@ export default function QCAnnotationReview({
 
   // ── UI state ──
   const [hideMarker, setHideMarker] = useState(false);
+
+  // ── Add mode ──
+  const addCategoryId = chosenAddCategoryId ?? annotation.categoryId;
+  const added = useMemo(
+    () => addedByImage[annotation.imageId] ?? [],
+    [addedByImage, annotation.imageId],
+  );
+  const shown = useMemo(() => added.filter((a) => !a.removed), [added]);
+  const setAdded = useCallback(
+    (update: (prev: AddedAnnotation[]) => AddedAnnotation[]) =>
+      setAddedByImage((prev) => ({
+        ...prev,
+        [annotation.imageId]: update(prev[annotation.imageId] ?? []),
+      })),
+    [setAddedByImage, annotation.imageId],
+  );
+  const addModeRef = useRef(addMode);
+  useEffect(() => {
+    addModeRef.current = addMode;
+  }, [addMode]);
+  const lastAddRef = useRef(0);
+  const { status: overlapStatus, insidePreviousImage } = useInsidePreviousImage(
+    annotation.imageId,
+    addMode && visible,
+  );
 
   // ── Review state (tracks what the user chose, persists across undo) ──
   const [reviewedCatId, setReviewedCatId] = useState<string | null>(null);
@@ -256,6 +315,7 @@ export default function QCAnnotationReview({
             'categoryId',
             'reviewCatId',
             'reviewedBy',
+            'owner',
             ...outsideBoundaryFields<'id'>(),
           ],
         },
@@ -274,6 +334,7 @@ export default function QCAnnotationReview({
             categoryId: a.categoryId,
             reviewCatId: a.reviewCatId ?? null,
             reviewed: !!a.reviewedBy,
+            owner: a.owner ?? null,
             outsideBoundary: isMarkedOutside(a),
             infoTags: infoTagNamesFor(infoTagData, a.id),
           })),
@@ -361,35 +422,69 @@ export default function QCAnnotationReview({
     const source = map.getSource(SOURCE_OTHER_ANNOTATIONS) as
       maplibregl.GeoJSONSource | undefined;
     if (!source) return;
+    const addedIds = new Set(added.map((a) => a.id));
     source.setData({
       type: 'FeatureCollection',
-      features: otherAnnotations.map((a) => {
-        const reviewCatId = ownReviews[a.id] ?? a.reviewCatId;
-        return {
-          type: 'Feature',
-          properties: {
-            label:
-              categories.find((c) => c.id === a.categoryId)?.name ?? 'Unknown',
-            reviewedLabel:
-              reviewCatId && reviewCatId !== a.categoryId
-                ? (categories.find((c) => c.id === reviewCatId)?.name ??
-                  'Unknown')
-                : '',
-            reviewed: a.reviewed || a.id in ownReviews,
-            infoTags: JSON.stringify(a.infoTags),
-            outside: !isAnnotationOnEffort(
-              image?.boundaryStatus,
-              a.outsideBoundary,
-            ),
-          },
-          geometry: {
-            type: 'Point',
-            coordinates: px2lngLat(a.x, a.y),
-          },
-        };
-      }),
+      features: otherAnnotations
+        .filter((a) => !addedIds.has(a.id))
+        .map((a) => {
+          const reviewCatId = ownReviews[a.id] ?? a.reviewCatId;
+          return {
+            type: 'Feature',
+            properties: {
+              label:
+                categories.find((c) => c.id === a.categoryId)?.name ??
+                'Unknown',
+              reviewedLabel:
+                reviewCatId && reviewCatId !== a.categoryId
+                  ? (categories.find((c) => c.id === reviewCatId)?.name ??
+                    'Unknown')
+                  : '',
+              reviewed: a.reviewed || a.id in ownReviews,
+              annotator: a.owner ? ownerName(a.owner) : '',
+              infoTags: JSON.stringify(a.infoTags),
+              outside: !isAnnotationOnEffort(
+                image?.boundaryStatus,
+                a.outsideBoundary,
+              ),
+            },
+            geometry: {
+              type: 'Point',
+              coordinates: px2lngLat(a.x, a.y),
+            },
+          };
+        }),
     });
-  }, [map, otherAnnotations, ownReviews, categories, image, px2lngLat, scale]);
+  }, [
+    map,
+    otherAnnotations,
+    added,
+    ownReviews,
+    ownerName,
+    categories,
+    image,
+    px2lngLat,
+    scale,
+  ]);
+
+  useEffect(() => {
+    if (!map || !scale) return;
+    const source = map.getSource(SOURCE_ADDED) as
+      maplibregl.GeoJSONSource | undefined;
+    if (!source) return;
+    source.setData({
+      type: 'FeatureCollection',
+      features: shown.map((a) => ({
+        type: 'Feature',
+        properties: {
+          id: a.id,
+          label:
+            categories.find((c) => c.id === a.categoryId)?.name ?? 'Unknown',
+        },
+        geometry: { type: 'Point', coordinates: px2lngLat(a.x, a.y) },
+      })),
+    });
+  }, [map, shown, categories, px2lngLat, scale]);
 
   // ── Tile loading ──
   const updateVisibleTiles = useCallback(
@@ -603,6 +698,39 @@ export default function QCAnnotationReview({
         },
       });
 
+      m.addSource(SOURCE_ADDED, {
+        type: 'geojson',
+        data: { type: 'FeatureCollection', features: [] },
+      });
+      m.addLayer({
+        id: LAYER_ADDED,
+        type: 'circle',
+        source: SOURCE_ADDED,
+        paint: {
+          'circle-radius': 7,
+          'circle-color': '#ffd600',
+          'circle-stroke-color': '#000000',
+          'circle-stroke-width': 1.5,
+        },
+      });
+      m.addLayer({
+        id: LAYER_ADDED_LABEL,
+        type: 'symbol',
+        source: SOURCE_ADDED,
+        layout: {
+          'text-field': ['get', 'label'],
+          'text-size': 12,
+          'text-offset': [0, -1.5],
+          'text-allow-overlap': true,
+          'text-font': ['Open Sans Regular'],
+        },
+        paint: {
+          'text-color': '#ffd600',
+          'text-halo-color': 'rgba(0,0,0,0.8)',
+          'text-halo-width': 2,
+        },
+      });
+
       const hoverPopup = new maplibregl.Popup({
         closeButton: false,
         closeOnClick: false,
@@ -636,6 +764,10 @@ export default function QCAnnotationReview({
           .replace(/&/g, '&amp;')
           .replace(/</g, '&lt;')
           .replace(/>/g, '&gt;');
+        const annotator = String(feat.properties?.annotator ?? '')
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;');
         const outside = feat.properties?.outside
           ? `<div style="font-size:11px;font-weight:600">${OUTSIDE_SURVEY_AREA}</div>`
           : '';
@@ -645,12 +777,15 @@ export default function QCAnnotationReview({
             `<div style="color:#000"><div>${escaped}</div>` +
               outside +
               `<div style="color:${statusColor};font-weight:600;font-size:11px">${statusText}</div>` +
+              (annotator
+                ? `<div style="font-size:11px">By: ${annotator}</div>`
+                : '') +
               `${hasInfoTagsRef.current ? `<div style="font-size:11px">Tags: ${escapedTags}</div>` : ''}</div>`,
           )
           .addTo(m);
       });
       m.on('mouseleave', LAYER_OTHER_ANNOTATIONS, () => {
-        m.getCanvas().style.cursor = '';
+        m.getCanvas().style.cursor = addModeRef.current ? 'crosshair' : '';
         hoverPopup.remove();
       });
 
@@ -1033,6 +1168,119 @@ export default function QCAnnotationReview({
     startWaiting,
   ]);
 
+  const addAnnotation = useCallback(
+    async (x: number, y: number) => {
+      if (!projectId || overlapStatus !== 'ready') return;
+      // Flag before the save (cleanup keeps the queue) and after it (redo a check that ran during the save).
+      const flagQueue = async () => {
+        const flagged = await client.models.Queue.update({
+          id: queueId,
+          topUpCheckedCount: -1 - Math.floor(Math.random() * 2 ** 30),
+        });
+        if (!flagged.data) {
+          console.error('Failed to flag queue for top-up', flagged.errors);
+        }
+      };
+      const id = crypto.randomUUID();
+      setAdded((prev) => [...prev, { id, x, y, categoryId: addCategoryId }]);
+      await flagQueue();
+      const { data, errors } = await client.models.Annotation.create({
+        id,
+        projectId,
+        setId: annotation.annotationSetId,
+        imageId: annotation.imageId,
+        categoryId: addCategoryId,
+        x,
+        y,
+        source: QC_REVIEW_SOURCE,
+        objectId: insidePreviousImage(x, y) ? undefined : id,
+        group,
+      });
+      if (!data) {
+        setAdded((prev) => prev.filter((a) => a.id !== id));
+        console.error('Failed to add annotation', errors);
+        alert('The annotation could not be saved. Please try again.');
+        return;
+      }
+      await flagQueue();
+    },
+    [
+      client,
+      projectId,
+      group,
+      queueId,
+      annotation.annotationSetId,
+      annotation.imageId,
+      addCategoryId,
+      insidePreviousImage,
+      overlapStatus,
+      setAdded,
+    ],
+  );
+
+  const removeAnnotation = useCallback(
+    async (row: AddedAnnotation) => {
+      const setRemoved = (removed: boolean) =>
+        setAdded((prev) =>
+          prev.map((a) => (a.id === row.id ? { ...a, removed } : a)),
+        );
+      setRemoved(true);
+      const { data, errors } = await client.models.Annotation.delete({
+        id: row.id,
+      });
+      if (!data) {
+        setRemoved(false);
+        console.error('Failed to remove annotation', errors);
+      }
+    },
+    [client, setAdded],
+  );
+
+  useEffect(() => {
+    if (!map || !scale || !image || !visible || !addMode) return;
+    map.getCanvas().style.cursor = 'crosshair';
+    map.doubleClickZoom.disable();
+    const onClick = (e: maplibregl.MapMouseEvent) => {
+      const target = e.originalEvent.target as HTMLElement | null;
+      if (target?.closest('.maplibregl-marker')) return;
+      const nearby = shown.find((a) => {
+        const p = map.project(px2lngLat(a.x, a.y));
+        return Math.hypot(p.x - e.point.x, p.y - e.point.y) <= 8;
+      });
+      if (nearby) {
+        void removeAnnotation(nearby);
+        return;
+      }
+      const onExisting = map.queryRenderedFeatures(e.point, {
+        layers: [LAYER_OTHER_ANNOTATIONS],
+      });
+      if (onExisting.length > 0) return;
+      // Prevent duplicate additions on double-click.
+      if (Date.now() - lastAddRef.current < 300) return;
+      const x = Math.round(e.lngLat.lng / scale);
+      const y = Math.round(-e.lngLat.lat / scale);
+      if (x < 0 || y < 0 || x > image.width || y > image.height) return;
+      lastAddRef.current = Date.now();
+      void addAnnotation(x, y);
+    };
+    map.on('click', onClick);
+    return () => {
+      map.off('click', onClick);
+      map.getCanvas().style.cursor = '';
+      map.doubleClickZoom.enable();
+    };
+  }, [
+    map,
+    scale,
+    image,
+    visible,
+    addMode,
+    shown,
+    px2lngLat,
+    addAnnotation,
+    removeAnnotation,
+  ]);
+
   // ── Hotkey handling ──
   useEffect(() => {
     if (!visible) return;
@@ -1040,7 +1288,8 @@ export default function QCAnnotationReview({
     const handleKeyDown = (e: KeyboardEvent) => {
       if (
         e.target instanceof HTMLInputElement ||
-        e.target instanceof HTMLTextAreaElement
+        e.target instanceof HTMLTextAreaElement ||
+        (e.target instanceof HTMLElement && e.target.closest('[role="switch"]'))
       )
         return;
 
@@ -1064,6 +1313,10 @@ export default function QCAnnotationReview({
       );
       if (matchingCategory) {
         e.preventDefault();
+        if (addMode && matchingCategory.id !== existingFpCategory?.id) {
+          setAddCategoryId(matchingCategory.id);
+          return;
+        }
         if (matchingCategory.id === annotation.categoryId) {
           handleApprove(); // Confirmed correct
         } else {
@@ -1098,6 +1351,8 @@ export default function QCAnnotationReview({
     handleFalsePositive,
     existingFpCategory,
     prev,
+    addMode,
+    setAddCategoryId,
   ]);
 
   // ── Render ──
@@ -1130,6 +1385,36 @@ export default function QCAnnotationReview({
               Reviewed
             </Badge>
           )}
+          <span className='flex items-center gap-2'>
+            <Switch
+              id={`qc-add-mode-${annotation.id}`}
+              checked={addMode}
+              onCheckedChange={(checked: boolean) => {
+                setAddMode(checked);
+                // Space approves; a focused switch would also flip.
+                (document.activeElement as HTMLElement | null)?.blur();
+              }}
+            />
+            <Label
+              htmlFor={`qc-add-mode-${annotation.id}`}
+              className='mb-0 text-sm'
+            >
+              Add missed animals
+            </Label>
+          </span>
+          {addMode &&
+            (overlapStatus === 'error' ? (
+              <Badge variant='danger'>
+                Could not check image overlaps. Reload to add animals
+              </Badge>
+            ) : (
+              <Badge variant='warning'>
+                Adding:{' '}
+                {categories.find((c) => c.id === addCategoryId)?.name ??
+                  'Unknown'}
+                {overlapStatus === 'loading' && ' (loading…)'}
+              </Badge>
+            ))}
           <span className='text-xs text-muted-foreground opacity-70'>
             Tip: Hold Tab to hide the marker
           </span>
@@ -1271,7 +1556,9 @@ export default function QCAnnotationReview({
                   className='text-muted-foreground'
                   style={{ fontSize: '14px' }}
                 >
-                  Press a shortcut key to approve or fix
+                  {addMode
+                    ? 'Press a shortcut key to choose the label to add'
+                    : 'Press a shortcut key to approve or fix'}
                 </span>
               </CardHeader>
               <CardContent className='flex flex-col gap-2 overflow-auto'>
@@ -1281,12 +1568,16 @@ export default function QCAnnotationReview({
                   .map((cat) => (
                     <Button
                       variant={
-                        cat.id === displayCategoryId ? 'info' : 'primary'
+                        cat.id === (addMode ? addCategoryId : displayCategoryId)
+                          ? 'info'
+                          : 'primary'
                       }
                       key={cat.id}
                       className='flex flex-row items-center justify-between gap-2'
                       onClick={() => {
-                        if (cat.id === annotation.categoryId) {
+                        if (addMode) {
+                          setAddCategoryId(cat.id);
+                        } else if (cat.id === annotation.categoryId) {
                           handleApprove();
                         } else {
                           handleRelabel(cat.id);
