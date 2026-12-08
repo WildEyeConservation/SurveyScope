@@ -901,18 +901,24 @@ export default function QCAnnotationReview({
     };
   }, [map, visible]);
 
-  // The marker is an HTML element rather than a map layer, so the peek hides
-  // the element itself alongside the label layer.
+  // The marker is an HTML element; everything else is a map layer.
   useEffect(() => {
     if (!map) return;
     const element = mainMarkerRef.current?.getElement();
     if (element) element.style.visibility = hideMarker ? 'hidden' : '';
-    if (map.getLayer(LAYER_MARKER_LABEL)) {
-      map.setLayoutProperty(
-        LAYER_MARKER_LABEL,
-        'visibility',
-        hideMarker ? 'none' : 'visible',
-      );
+    for (const layer of [
+      LAYER_MARKER_LABEL,
+      LAYER_OTHER_ANNOTATIONS,
+      LAYER_ADDED,
+      LAYER_ADDED_LABEL,
+    ]) {
+      if (map.getLayer(layer)) {
+        map.setLayoutProperty(
+          layer,
+          'visibility',
+          hideMarker ? 'none' : 'visible',
+        );
+      }
     }
   }, [hideMarker, map]);
 
@@ -1500,7 +1506,7 @@ export default function QCAnnotationReview({
               </Badge>
             ))}
           <span className='text-xs text-muted-foreground opacity-70'>
-            Tip: Hold Tab to hide the marker
+            Tip: Hold Tab to hide all markers
           </span>
         </div>
         <button
