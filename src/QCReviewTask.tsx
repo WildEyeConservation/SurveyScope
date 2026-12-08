@@ -1,4 +1,5 @@
 import {
+  ChangeMessageVisibilityCommand,
   DeleteMessageCommand,
   ReceiveMessageCommand,
 } from '@aws-sdk/client-sqs';
@@ -40,6 +41,11 @@ export default function QCReviewTask() {
   const [projectId, setProjectId] = useState<string | undefined>(undefined);
   const [group, setGroup] = useState<string | undefined>(undefined);
   const processedRef = useRef<Set<string>>(new Set());
+  const mountedRef = useRef(true);
+  // Unacknowledged messages by id, with the latest receipt handle.
+  const heldRef = useRef(
+    new Map<string, { url: string; receiptHandle: string }>(),
+  );
 
   const [queueZoom, setQueueZoom] = useState<number | null>(null);
   const [ownReviews, setOwnReviews] = useState<Record<string, string>>({});
@@ -96,8 +102,41 @@ export default function QCReviewTask() {
     };
   }, [annotationSetId, client]);
 
+  // A ref, so a new client function doesn't count as leaving the page.
+  const getSqsClientRef = useRef(getSqsClient);
+  getSqsClientRef.current = getSqsClient;
+  const releaseMessage = useCallback(
+    async (url: string, receiptHandle: string) => {
+      const sqsClient = await getSqsClientRef.current();
+      await sqsClient.send(
+        new ChangeMessageVisibilityCommand({
+          QueueUrl: url,
+          ReceiptHandle: receiptHandle,
+          VisibilityTimeout: 0,
+        }),
+      );
+    },
+    [],
+  );
+
+  // Leaving the page must stop polling and hand back unreviewed work, or
+  // the queue stays in flight and never finishes.
+  useEffect(() => {
+    mountedRef.current = true;
+    const held = heldRef.current;
+    return () => {
+      mountedRef.current = false;
+      for (const { url, receiptHandle } of held.values()) {
+        void releaseMessage(url, receiptHandle).catch((err) =>
+          console.warn('QC message release failed', err),
+        );
+      }
+      held.clear();
+    };
+  }, [releaseMessage]);
+
   const fetcher = useCallback(async () => {
-    while (true) {
+    while (mountedRef.current) {
       if (!queueUrl) {
         await new Promise((r) => setTimeout(r, 2000));
         continue;
@@ -115,6 +154,10 @@ export default function QCReviewTask() {
 
       if (response.Messages) {
         const entity = response.Messages[0];
+        if (!mountedRef.current) {
+          await releaseMessage(queueUrl, entity.ReceiptHandle!);
+          break;
+        }
         const body = JSON.parse(entity.Body!);
         body.message_id = crypto.randomUUID();
 
@@ -135,6 +178,10 @@ export default function QCReviewTask() {
           await new Promise((r) => setTimeout(r, 500));
           continue;
         }
+        heldRef.current.set(entity.MessageId!, {
+          url: queueUrl,
+          receiptHandle: entity.ReceiptHandle!,
+        });
 
         body.ack = async () => {
           try {
@@ -154,6 +201,12 @@ export default function QCReviewTask() {
             // annotation is not recorded as handled below.
             throw err;
           }
+          if (
+            heldRef.current.get(entity.MessageId!)?.receiptHandle ===
+            entity.ReceiptHandle
+          ) {
+            heldRef.current.delete(entity.MessageId!);
+          }
           // Marking the annotation handled only after its message is really
           // gone: doing it on receipt meant a redelivery following a failed
           // save was discarded here as a duplicate, losing the review. A
@@ -170,7 +223,8 @@ export default function QCReviewTask() {
         await new Promise((r) => setTimeout(r, 5000));
       }
     }
-  }, [queueUrl, getSqsClient]);
+    throw new Error('QC review page closed');
+  }, [queueUrl, getSqsClient, releaseMessage]);
 
   return (
     <div
