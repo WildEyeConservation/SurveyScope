@@ -87,6 +87,7 @@ export const outputBucket = defineStorage({
       allow.resource(launchInfoTags).to(['write']),
       allow.resource(launchHomography).to(['write']),
       allow.resource(launchIndividualId).to(['write']),
+      allow.resource(findAndRequeueMissingLocations).to(['write']),
       allow.resource(reconcilePretileLaunches).to(['read', 'delete']),
       allow.resource(reconcileIndividualId).to(['read', 'delete']),
       allow.groups(['sysadmin']).to(['read', 'write', 'delete'])
@@ -94,7 +95,7 @@ export const outputBucket = defineStorage({
     // QC review manifests for tracking sampled annotations
     'qc-review-manifests/*': [
       allow.resource(launchQCReview).to(['write']),
-      allow.resource(findAndRequeueMissingLocations).to(['read']),
+      allow.resource(findAndRequeueMissingLocations).to(['read', 'write']),
       allow.groups(['sysadmin']).to(['read', 'write', 'delete'])
     ],
     'info-tag-manifests/*': [

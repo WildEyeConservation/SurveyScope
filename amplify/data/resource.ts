@@ -575,6 +575,8 @@ const schema = a
         locationManifestS3Key: a.string(),
         emptyQueueTimestamp: a.string(),
         requeuesCompleted: a.integer().default(0),
+        // Launched count at the last sample check.
+        topUpCheckedCount: a.integer(),
         lastObservationAt: a.string(),
         lastAccessedAt: a.string(),
         inactivityWarnedAt: a.string(),

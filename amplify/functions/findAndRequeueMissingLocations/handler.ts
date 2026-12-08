@@ -6,6 +6,7 @@ import type { GraphQLResult } from '@aws-amplify/api-graphql';
 import {
   S3Client,
   GetObjectCommand,
+  PutObjectCommand,
 } from '@aws-sdk/client-s3';
 import {
   SQSClient,
@@ -17,6 +18,12 @@ import pLimit from 'p-limit';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
 import { createSampleStore } from '../falseNegativeSamples/store';
+import { enqueuePretile } from '../shared/enqueuePretile';
+import { isConditionFailure } from '../shared/conditionFailure';
+import {
+  MAX_QC_TOP_UP_ROUNDS,
+  planQCTopUp,
+} from '../../../shared/qcReviewSample';
 import {
   listQueues,
   observationsByAnnotationSetId,
@@ -29,6 +36,12 @@ import {
 const updateQueue = /* GraphQL */ `
   mutation UpdateQueue($input: UpdateQueueInput!) {
     updateQueue(input: $input) { id group }
+  }
+`;
+
+const updateQueueConditional = /* GraphQL */ `
+  mutation UpdateQueue($input: UpdateQueueInput!, $condition: ModelQueueConditionInput) {
+    updateQueue(input: $input, condition: $condition) { id group }
   }
 `;
 
@@ -111,6 +124,8 @@ type QueueRecord = {
   locationManifestS3Key?: string | null;
   emptyQueueTimestamp?: string | null;
   requeuesCompleted?: number | null;
+  topUpCheckedCount?: number | null;
+  createdAt?: string | null;
 };
 
 type Location = {
@@ -163,8 +178,11 @@ export const handler: Handler = async () => {
 
     let requeuedTotal = 0;
     for (const queue of candidateQueues) {
-      const requeued = await processQueue(queue);
-      requeuedTotal += requeued;
+      try {
+        requeuedTotal += await processQueue(queue);
+      } catch (error) {
+        console.error('Failed to process queue', { queueId: queue.id, error });
+      }
     }
 
     console.log('Requeue check complete', {
@@ -219,16 +237,7 @@ async function fetchCandidateQueues(): Promise<QueueRecord[]> {
     const page = response.data?.listQueues;
     for (const item of page?.items || []) {
       if (item) {
-        const isCandidate =
-          item.approximateSize === 0 &&
-          item.locationManifestS3Key &&
-          item.launchedCount != null &&
-          item.launchedCount > 0 &&
-          item.observedCount != null &&
-          item.observedCount < item.launchedCount &&
-          (item.requeuesCompleted ?? 0) < MAX_REQUEUES;
-
-        if (isCandidate) {
+        if (isRequeueCandidate(item) || needsQCTopUp(item)) {
           console.log('Found candidate queue', {
             id: item.id,
             name: item.name,
@@ -247,7 +256,33 @@ async function fetchCandidateQueues(): Promise<QueueRecord[]> {
   return queues;
 }
 
+function isRequeueCandidate(item: QueueRecord): boolean {
+  return (
+    item.approximateSize === 0 &&
+    !!item.locationManifestS3Key &&
+    item.launchedCount != null &&
+    item.launchedCount > 0 &&
+    item.observedCount != null &&
+    item.observedCount < item.launchedCount &&
+    (item.requeuesCompleted ?? 0) < MAX_REQUEUES
+  );
+}
+
+function needsQCTopUp(item: QueueRecord): boolean {
+  return (
+    item.tag === 'qc-review' &&
+    item.approximateSize === 0 &&
+    !!item.locationManifestS3Key &&
+    (item.launchedCount ?? 0) > 0 &&
+    item.topUpCheckedCount !== item.launchedCount
+  );
+}
+
 async function processQueue(queue: QueueRecord): Promise<number> {
+  if (needsQCTopUp(queue) || !isRequeueCandidate(queue)) {
+    return processQCTopUp(queue);
+  }
+
   console.log('Processing queue', {
     queueId: queue.id,
     name: queue.name,
@@ -816,6 +851,305 @@ async function processQCRequeue(queue: QueueRecord): Promise<number> {
   return unreviewedAnnotations.length;
 }
 
+type QCManifest = {
+  annotationSetId?: string;
+  categoryId?: string;
+  annotatorUserIds?: string[];
+  samplePercent?: number;
+  poolSize?: number;
+  launchedAt?: string;
+  topUpRounds?: number;
+  items?: QCManifestItem[];
+  // Top-up items recorded in items but not yet confirmed sent.
+  pending?: QCManifestItem[];
+  pendingAttempts?: number;
+  pendingFlag?: number | null;
+};
+
+const MAX_PENDING_ATTEMPTS = 3;
+
+type QCTopUpAnnotation = QCAnnotationForRequeue & {
+  owner?: string | null;
+  source?: string | null;
+  reviewCatId?: string | null;
+  createdAt?: string | null;
+};
+
+const annotationsByCategoryIdQuery = /* GraphQL */ `
+  query AnnotationsByCategoryId(
+    $categoryId: ID!
+    $filter: ModelAnnotationFilterInput
+    $limit: Int
+    $nextToken: String
+  ) {
+    annotationsByCategoryId(
+      categoryId: $categoryId
+      filter: $filter
+      limit: $limit
+      nextToken: $nextToken
+    ) {
+      items { id imageId categoryId setId x y owner source reviewCatId createdAt }
+      nextToken
+    }
+  }
+`;
+
+// Review additions grow the pool the sample percentage is taken from.
+async function processQCTopUp(queue: QueueRecord): Promise<number> {
+  if (!(await checkSqsEmpty(queue.url))) return 0;
+
+  // Reviewers change topUpCheckedCount on every addition; stale writes fail.
+  const flag = queue.topUpCheckedCount;
+  let expected = queue.launchedCount ?? 0;
+  const updateIfUnchanged = async (input: Record<string, unknown>) => {
+    try {
+      await executeGraphql(updateQueueConditional, {
+        input: { id: queue.id, ...input },
+        condition: {
+          launchedCount: { eq: expected },
+          topUpCheckedCount:
+            flag == null ? { attributeExists: false } : { eq: flag },
+        },
+      });
+      return true;
+    } catch (error) {
+      if (isConditionFailure(error)) return false;
+      throw error;
+    }
+  };
+  const markChecked = (count: number) =>
+    updateIfUnchanged({ launchedCount: count, topUpCheckedCount: count });
+
+  const key = queue.locationManifestS3Key!;
+  let manifest: QCManifest;
+  try {
+    manifest = await readQCManifest(key);
+  } catch (error) {
+    console.error('QC top-up could not read its manifest', error);
+    await markChecked(expected).catch(() => undefined);
+    return 0;
+  }
+  if (
+    manifest.annotationSetId !== queue.annotationSetId ||
+    !key.startsWith(`qc-review-manifests/${queue.annotationSetId}/`)
+  ) {
+    console.error('QC manifest does not belong to this queue', { queueId: queue.id });
+    await markChecked(expected).catch(() => undefined);
+    return 0;
+  }
+  const items = manifest.items ?? [];
+  if (manifest.pending?.length) {
+    // Additions since the batch was planned need a fresh plan.
+    const unchangedSincePlan = (flag ?? null) === (manifest.pendingFlag ?? null);
+    return sendPendingTopUp(queue, key, manifest, async (count) =>
+      unchangedSincePlan ? markChecked(count) : false
+    );
+  }
+
+  let written = false;
+  try {
+    const rounds = manifest.topUpRounds ?? 0;
+    if (
+      rounds >= MAX_QC_TOP_UP_ROUNDS ||
+      !manifest.categoryId ||
+      typeof manifest.samplePercent !== 'number' ||
+      typeof manifest.poolSize !== 'number'
+    ) {
+      await markChecked(items.length);
+      return 0;
+    }
+
+    const annotations = await fetchCategoryAnnotations(
+      manifest.categoryId,
+      queue.annotationSetId!
+    );
+    const plan = planQCTopUp({
+      annotations,
+      poolSize: manifest.poolSize,
+      samplePercent: manifest.samplePercent,
+      launchedIds: new Set(items.map((i) => i.annotationId)),
+      launchedAt: manifest.launchedAt ?? queue.createdAt ?? '',
+      annotatorUserIds: manifest.annotatorUserIds,
+    });
+    const picked = randomSample(plan.candidates, plan.shortfall);
+    console.log('QC top-up check', {
+      queueId: queue.id,
+      added: plan.added,
+      shortfall: plan.shortfall,
+      picked: picked.length,
+    });
+    if (picked.length === 0) {
+      await markChecked(items.length);
+      return 0;
+    }
+
+    const total = items.length + picked.length;
+    // The hold stays on (topUpCheckedCount !== launchedCount) until sent.
+    if (
+      !(await updateIfUnchanged({
+        launchedCount: total,
+        approximateSize: picked.length,
+        emptyQueueTimestamp: null,
+      }))
+    ) {
+      return 0;
+    }
+    expected = total;
+
+    const pending = picked.map((a) => ({ annotationId: a.id, imageId: a.imageId }));
+    const updated: QCManifest = {
+      ...manifest,
+      topUpRounds: rounds + 1,
+      items: [...items, ...pending],
+      pending,
+      pendingAttempts: 0,
+      pendingFlag: flag ?? null,
+    };
+    await writeQCManifest(key, updated);
+    written = true;
+    await pretileImages(queue, picked);
+    return await sendPendingTopUp(queue, key, updated, markChecked);
+  } catch (error) {
+    console.error('QC top-up failed', error);
+    if (!written) await markChecked(items.length).catch(() => undefined);
+    return 0;
+  }
+}
+
+async function sendPendingTopUp(
+  queue: QueueRecord,
+  key: string,
+  manifest: QCManifest,
+  markChecked: (count: number) => Promise<boolean>
+): Promise<number> {
+  const pending = manifest.pending ?? [];
+  const attempts = (manifest.pendingAttempts ?? 0) + 1;
+  if (attempts > MAX_PENDING_ATTEMPTS) {
+    // Unsendable items leave the sample so requeue doesn't retry them.
+    const dropped = new Set(pending.map((p) => p.annotationId));
+    const items = (manifest.items ?? []).filter((i) => !dropped.has(i.annotationId));
+    await writeQCManifest(key, { ...manifest, items, pending: [] });
+    await markChecked(items.length);
+    return 0;
+  }
+  await writeQCManifest(key, { ...manifest, pendingAttempts: attempts });
+  const byImage = new Map<string, string[]>();
+  for (const item of pending) {
+    byImage.set(item.imageId, [...(byImage.get(item.imageId) ?? []), item.annotationId]);
+  }
+  const unreviewed = await fetchUnreviewedQCAnnotations(byImage, queue.annotationSetId!);
+  const sentIds =
+    unreviewed.length > 0 ? await requeueQCAnnotations(queue, unreviewed) : new Set<string>();
+  const unsent = unreviewed
+    .filter((a) => !sentIds.has(a.id))
+    .map((a) => ({ annotationId: a.id, imageId: a.imageId }));
+  await writeQCManifest(key, { ...manifest, pending: unsent, pendingAttempts: attempts });
+  if (sentIds.size > 0) {
+    await executeGraphql(updateQueue, {
+      input: { id: queue.id, approximateSize: sentIds.size, emptyQueueTimestamp: null },
+    });
+    await logTopUpAction(queue, sentIds.size);
+  }
+  if (unsent.length === 0) await markChecked(manifest.items?.length ?? 0);
+  return sentIds.size;
+}
+
+async function pretileImages(
+  queue: QueueRecord,
+  annotations: QCTopUpAnnotation[]
+): Promise<void> {
+  try {
+    await enqueuePretile({
+      projectId: queue.projectId,
+      annotationSetId: queue.annotationSetId ?? null,
+      workflow: 'qc-review',
+      imageIds: annotations.map((a) => a.imageId),
+      executeGraphql,
+      outputsBucket: env.OUTPUTS_BUCKET_NAME,
+      queueUrl: env.PRETILE_QUEUE_URL,
+      refreshQueueUrl: env.REFRESH_TILES_QUEUE_URL,
+      sqsClient,
+      s3Client,
+      skipProjectStamp: true,
+    });
+  } catch (error) {
+    console.warn('Failed to pretile top-up images', error);
+  }
+}
+
+async function readQCManifest(key: string): Promise<QCManifest> {
+  const response = await s3Client.send(
+    new GetObjectCommand({ Bucket: env.OUTPUTS_BUCKET_NAME, Key: key })
+  );
+  const body = await response.Body?.transformToString();
+  if (!body) throw new Error('Empty QC manifest file');
+  return JSON.parse(body) as QCManifest;
+}
+
+async function writeQCManifest(key: string, manifest: QCManifest): Promise<void> {
+  await s3Client.send(
+    new PutObjectCommand({
+      Bucket: env.OUTPUTS_BUCKET_NAME,
+      Key: key,
+      Body: JSON.stringify(manifest),
+      ContentType: 'application/json',
+    })
+  );
+}
+
+async function fetchCategoryAnnotations(
+  categoryId: string,
+  annotationSetId: string
+): Promise<QCTopUpAnnotation[]> {
+  const all: QCTopUpAnnotation[] = [];
+  let nextToken: string | null = null;
+  do {
+    const data: {
+      annotationsByCategoryId?: {
+        items?: Array<QCTopUpAnnotation | null>;
+        nextToken?: string | null;
+      };
+    } = await executeGraphql(annotationsByCategoryIdQuery, {
+      categoryId,
+      filter: { setId: { eq: annotationSetId } },
+      limit: 10000,
+      nextToken,
+    });
+    const page = data.annotationsByCategoryId;
+    for (const item of page?.items ?? []) if (item) all.push(item);
+    nextToken = page?.nextToken ?? null;
+  } while (nextToken);
+  return all;
+}
+
+function randomSample<T>(arr: T[], count: number): T[] {
+  if (count <= 0) return [];
+  const copy = arr.slice();
+  for (let i = copy.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy.slice(0, count);
+}
+
+async function logTopUpAction(queue: QueueRecord, count: number): Promise<void> {
+  try {
+    const data = await executeGraphql<{
+      getProject?: { name?: string; organizationId?: string } | null;
+    }>(getProject, { id: queue.projectId });
+    await executeGraphql(createAdminActionLog, {
+      input: {
+        userId: 'SurveyScope',
+        message: `Added ${count} annotations to review queue "${queue.name}" to keep its sample percentage in project "${data.getProject?.name ?? 'Unknown'}"`,
+        projectId: queue.projectId,
+        group: data.getProject?.organizationId,
+      },
+    });
+  } catch (error) {
+    console.warn('Failed to create admin action log', error);
+  }
+}
+
 async function downloadQCManifest(key: string): Promise<QCManifestItem[]> {
   const bucketName = env.OUTPUTS_BUCKET_NAME;
   if (!bucketName) {
@@ -912,12 +1246,13 @@ async function fetchUnreviewedQCAnnotations(
 async function requeueQCAnnotations(
   queue: QueueRecord,
   annotations: QCAnnotationForRequeue[]
-): Promise<void> {
+): Promise<Set<string>> {
   const queueType = await getQueueType(queue.url);
   const groupId = randomUUID();
   const batchSize = 10;
   const limit = pLimit(10);
   const tasks: Array<Promise<void>> = [];
+  const sentIds = new Set<string>();
 
   console.log('Sending QC requeue messages to SQS', {
     queueUrl: queue.url,
@@ -957,18 +1292,26 @@ async function requeueQCAnnotations(
 
     tasks.push(
       limit(async () => {
-        await sqsClient.send(
-          new SendMessageBatchCommand({
-            QueueUrl: queue.url,
-            Entries: entries,
-          })
-        );
+        try {
+          const result = await sqsClient.send(
+            new SendMessageBatchCommand({
+              QueueUrl: queue.url,
+              Entries: entries,
+            })
+          );
+          for (const entry of result.Successful ?? []) {
+            sentIds.add(entry.Id!.slice('msg-'.length));
+          }
+        } catch (error) {
+          console.error('Failed to send QC message batch', error);
+        }
       })
     );
   }
 
   await Promise.all(tasks);
-  console.log('Finished requeuing QC annotations');
+  console.log('Finished requeuing QC annotations', { sent: sentIds.size });
+  return sentIds;
 }
 
 // ── Homography requeue logic ──

@@ -6,9 +6,10 @@ import { useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { useParams } from 'react-router-dom';
 import { GlobalContext, UserContext } from './Context';
 import { JobsRemaining } from './JobsRemaining';
-import QCAnnotationReview from './QCAnnotationReview';
+import QCAnnotationReview, { type AddedAnnotation } from './QCAnnotationReview';
 import { TaskBuffer } from './TaskBuffer';
 import { touchQueue } from './touchQueue';
+import { useOwnerName } from './useOwnerName';
 import useUnsavedWorkGuard from './useUnsavedWorkGuard';
 import { fetchAllPaginatedResults } from './utils';
 
@@ -25,6 +26,12 @@ export default function QCReviewTask() {
   const { client } = useContext(GlobalContext)!;
   const [index, setIndex] = useState(0);
   const [legendCollapsed, setLegendCollapsed] = useState(false);
+  const [addMode, setAddMode] = useState(false);
+  const ownerName = useOwnerName();
+  const [addCategoryId, setAddCategoryId] = useState<string | null>(null);
+  const [addedByImage, setAddedByImage] = useState<
+    Record<string, AddedAnnotation[]>
+  >({});
   useUnsavedWorkGuard();
   const [queueUrl, setQueueUrl] = useState<string | undefined>(undefined);
   const [annotationSetId, setAnnotationSetId] = useState<string | undefined>(
@@ -200,6 +207,13 @@ export default function QCReviewTask() {
                     queueId: membership.queueId!,
                   }))}
                 legendCollapsed={legendCollapsed}
+                ownerName={ownerName}
+                addMode={addMode}
+                setAddMode={setAddMode}
+                addCategoryId={addCategoryId}
+                setAddCategoryId={setAddCategoryId}
+                addedByImage={addedByImage}
+                setAddedByImage={setAddedByImage}
                 setLegendCollapsed={setLegendCollapsed}
                 ownReviews={ownReviews}
                 recordOwnReview={recordOwnReview}

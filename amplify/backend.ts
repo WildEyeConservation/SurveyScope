@@ -2897,6 +2897,7 @@ const launchLambdasUsingPretile = [
   backend.launchInfoTags,
   backend.launchHomography,
   backend.launchIndividualId,
+  backend.findAndRequeueMissingLocations,
 ];
 
 for (const fn of launchLambdasUsingPretile) {

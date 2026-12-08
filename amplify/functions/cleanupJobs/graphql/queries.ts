@@ -3198,6 +3198,7 @@ export const listQueues = /* GraphQL */ `query ListQueues(
       locationManifestS3Key
       emptyQueueTimestamp
       requeuesCompleted
+      topUpCheckedCount
       lastObservationAt
       __typename
     }
