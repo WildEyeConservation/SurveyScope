@@ -15,6 +15,21 @@ export function applyActiveMarkerStyle(element: HTMLElement) {
   ].join(';');
 }
 
+// QC review: a small solid dot so the animal stays visible.
+const REVIEW_MARKER_SIZE = 10;
+
+export function applyReviewMarkerStyle(element: HTMLElement) {
+  element.style.cssText = [
+    `width:${REVIEW_MARKER_SIZE}px`,
+    `height:${REVIEW_MARKER_SIZE}px`,
+    'border-radius:50%',
+    'box-sizing:border-box',
+    `background:${ACTIVE_MARKER_COLOR}`,
+    'border:1px solid #000',
+    'cursor:move',
+  ].join(';');
+}
+
 // Set once, at creation - maplibre positions markers by writing to
 // element.style.transform, so the container's cssText must not be rewritten
 // afterwards.
