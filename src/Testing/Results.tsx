@@ -57,6 +57,7 @@ type TestResult = {
   annotationSetId: string;
   testPreset: { name: string; ownerProjectId?: string | null };
   labelsLinked?: boolean | null;
+  testSetId?: string | null;
   categoryCounts: {
     categoryName: string;
     userCount: number;
@@ -156,6 +157,9 @@ export default function Results() {
                 'categoryCounts.testCount',
                 ...(hasModelField('TestResult', 'labelsLinked')
                   ? ['labelsLinked' as 'id']
+                  : []),
+                ...(hasModelField('TestResult', 'testSetId')
+                  ? ['testSetId' as 'id']
                   : []),
               ],
             },
@@ -441,7 +445,11 @@ export default function Results() {
         meta: { className: 'w-20 text-center' },
         cell: ({ row }) => (
           <a
-            href={`/surveys/${row.original.testPreset.ownerProjectId ?? survey?.value}/location/${row.original.locationId}/${row.original.annotationSetId}`}
+            href={
+              row.original.testSetId
+                ? `/test-results/${row.original.id}`
+                : `/surveys/${row.original.testPreset.ownerProjectId ?? survey?.value}/location/${row.original.locationId}/${row.original.annotationSetId}`
+            }
             target='_blank'
             rel='noreferrer'
           >

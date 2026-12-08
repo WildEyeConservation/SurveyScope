@@ -696,6 +696,12 @@ const schema = a
         passedOnTotal: a.boolean().required(),
         // Set when per-label counts were recorded for every linked label.
         labelsLinked: a.boolean(),
+        // The set holding the user's marks and the box they were shown (centre x/y).
+        testSetId: a.id(),
+        boxX: a.float(),
+        boxY: a.float(),
+        boxWidth: a.float(),
+        boxHeight: a.float(),
         categoryCounts: a.hasMany('TestResultCategoryCount', 'testResultId'),
         group: a.string(),
       })

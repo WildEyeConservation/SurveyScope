@@ -123,6 +123,18 @@ export default function useCreateTestResult({
       hasModelField('TestResult', 'labelsLinked') ? { labelsLinked: true } : {}
     ) as object;
 
+    const reviewFields = (
+      testSetId && hasModelField('TestResult', 'testSetId')
+        ? {
+            testSetId,
+            boxX: location.x,
+            boxY: location.y,
+            boxWidth: location.width,
+            boxHeight: location.height,
+          }
+        : {}
+    ) as object;
+
     const existingId = testResultIdRef.current;
     let testResult: Schema['TestResult']['type'];
     if (existingId) {
@@ -150,6 +162,7 @@ export default function useCreateTestResult({
         passedOnTotal: false,
         group: project.organizationId,
         ...linkedFlag,
+        ...reviewFields,
       });
       testResult = newTestResult!;
     }
@@ -191,6 +204,7 @@ export default function useCreateTestResult({
     annotationSetId,
     annotationSetToUse,
     testPresetId,
+    testSetId,
     labelNames,
     grownBox,
   ]);
