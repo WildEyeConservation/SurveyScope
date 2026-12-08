@@ -28,7 +28,7 @@ import {
   OUTSIDE_SURVEY_AREA,
 } from '../shared/boundaryStatus';
 import { QC_REVIEW_SOURCE } from '../shared/qcReviewSample';
-import { applyActiveMarkerStyle } from './activeMarkerStyle';
+import { applyReviewMarkerStyle } from './activeMarkerStyle';
 import type { Schema } from './amplify/client-schema';
 import { isMarkedOutside, outsideBoundaryFields } from './annotationBoundary';
 import {
@@ -680,7 +680,7 @@ export default function QCAnnotationReview({
         layout: {
           'text-field': ['get', 'label'],
           'text-size': 14,
-          'text-offset': [0, -2],
+          'text-offset': [0, -1.5],
           'text-allow-overlap': true,
           'text-ignore-placement': true,
           'text-font': ['Open Sans Regular'],
@@ -800,10 +800,10 @@ export default function QCAnnotationReview({
         hoverPopup.remove();
       });
 
-      // The active-marker ring, which doubles as the drag handle for moving
+      // The active-marker dot, which doubles as the drag handle for moving
       // the annotation.
       const handleEl = document.createElement('div');
-      applyActiveMarkerStyle(handleEl);
+      applyReviewMarkerStyle(handleEl);
       const mainMarker = new maplibregl.Marker({
         element: handleEl,
         draggable: true,
