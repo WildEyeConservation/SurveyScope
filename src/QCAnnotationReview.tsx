@@ -242,6 +242,7 @@ export default function QCAnnotationReview({
     addModeRef.current = addMode;
   }, [addMode]);
   const lastAddRef = useRef(0);
+  const pointerRef = useRef<maplibregl.Point | null>(null);
   const [menu, setMenu] = useState<MenuState | null>(null);
   const [relabelTarget, setRelabelTarget] = useState<AddedAnnotation | null>(
     null,
@@ -1189,18 +1190,18 @@ export default function QCAnnotationReview({
   }, [client, queueId]);
 
   const addAnnotation = useCallback(
-    async (x: number, y: number) => {
+    async (x: number, y: number, categoryId: string) => {
       if (!projectId || overlapStatus !== 'ready') return;
       // Flag before the save (cleanup keeps the queue) and after it (redo a check that ran during the save).
       const id = crypto.randomUUID();
-      setAdded((prev) => [...prev, { id, x, y, categoryId: addCategoryId }]);
+      setAdded((prev) => [...prev, { id, x, y, categoryId }]);
       await flagQueue();
       const { data, errors } = await client.models.Annotation.create({
         id,
         projectId,
         setId: annotation.annotationSetId,
         imageId: annotation.imageId,
-        categoryId: addCategoryId,
+        categoryId,
         x,
         y,
         source: QC_REVIEW_SOURCE,
@@ -1222,7 +1223,6 @@ export default function QCAnnotationReview({
       flagQueue,
       annotation.annotationSetId,
       annotation.imageId,
-      addCategoryId,
       insidePreviousImage,
       overlapStatus,
       setAdded,
@@ -1302,37 +1302,60 @@ export default function QCAnnotationReview({
     };
   }, [map, visible, shown, px2lngLat, removeAnnotation, updateAdded]);
 
+  const addAt = useCallback(
+    (
+      point: maplibregl.Point,
+      lngLat: maplibregl.LngLat,
+      categoryId: string,
+    ) => {
+      if (!map || !scale || !image) return;
+      const onAdded = shown.some((a) => {
+        const p = map.project(px2lngLat(a.x, a.y));
+        return Math.hypot(p.x - point.x, p.y - point.y) <= 8;
+      });
+      if (onAdded) return;
+      const onExisting = map.queryRenderedFeatures(point, {
+        layers: [LAYER_OTHER_ANNOTATIONS],
+      });
+      if (onExisting.length > 0) return;
+      // Prevent duplicate additions on double-click or a double key press.
+      if (Date.now() - lastAddRef.current < 300) return;
+      const x = Math.round(lngLat.lng / scale);
+      const y = Math.round(-lngLat.lat / scale);
+      if (x < 0 || y < 0 || x > image.width || y > image.height) return;
+      lastAddRef.current = Date.now();
+      void addAnnotation(x, y, categoryId);
+    },
+    [map, scale, image, shown, px2lngLat, addAnnotation],
+  );
+
   useEffect(() => {
-    if (!map || !scale || !image || !visible || !addMode) return;
+    if (!map || !visible || !addMode) return;
     map.getCanvas().style.cursor = 'crosshair';
     map.doubleClickZoom.disable();
     const onClick = (e: maplibregl.MapMouseEvent) => {
       const target = e.originalEvent.target as HTMLElement | null;
       if (target?.closest('.maplibregl-marker')) return;
-      const onAdded = shown.some((a) => {
-        const p = map.project(px2lngLat(a.x, a.y));
-        return Math.hypot(p.x - e.point.x, p.y - e.point.y) <= 8;
-      });
-      if (onAdded) return;
-      const onExisting = map.queryRenderedFeatures(e.point, {
-        layers: [LAYER_OTHER_ANNOTATIONS],
-      });
-      if (onExisting.length > 0) return;
-      // Prevent duplicate additions on double-click.
-      if (Date.now() - lastAddRef.current < 300) return;
-      const x = Math.round(e.lngLat.lng / scale);
-      const y = Math.round(-e.lngLat.lat / scale);
-      if (x < 0 || y < 0 || x > image.width || y > image.height) return;
-      lastAddRef.current = Date.now();
-      void addAnnotation(x, y);
+      addAt(e.point, e.lngLat, addCategoryId);
+    };
+    const onMove = (e: maplibregl.MapMouseEvent) => {
+      pointerRef.current = e.point;
+    };
+    const onOut = () => {
+      pointerRef.current = null;
     };
     map.on('click', onClick);
+    map.on('mousemove', onMove);
+    map.on('mouseout', onOut);
     return () => {
       map.off('click', onClick);
+      map.off('mousemove', onMove);
+      map.off('mouseout', onOut);
+      pointerRef.current = null;
       map.getCanvas().style.cursor = '';
       map.doubleClickZoom.enable();
     };
-  }, [map, scale, image, visible, addMode, shown, px2lngLat, addAnnotation]);
+  }, [map, visible, addMode, addAt, addCategoryId]);
 
   // ── Hotkey handling ──
   useEffect(() => {
@@ -1367,7 +1390,12 @@ export default function QCAnnotationReview({
       if (matchingCategory) {
         e.preventDefault();
         if (addMode && matchingCategory.id !== existingFpCategory?.id) {
+          // Drop a point of this label at the cursor, like the annotator.
           setAddCategoryId(matchingCategory.id);
+          const point = pointerRef.current;
+          if (map && point && !e.repeat) {
+            addAt(point, map.unproject(point), matchingCategory.id);
+          }
           return;
         }
         if (matchingCategory.id === annotation.categoryId) {
@@ -1406,6 +1434,8 @@ export default function QCAnnotationReview({
     prev,
     addMode,
     setAddCategoryId,
+    addAt,
+    map,
     relabelTarget,
   ]);
 
@@ -1622,7 +1652,7 @@ export default function QCAnnotationReview({
                   style={{ fontSize: '14px' }}
                 >
                   {addMode
-                    ? 'Press a shortcut key to choose the label to add. Right-click a yellow point to edit or delete it'
+                    ? 'Click, or press a shortcut key with the cursor on the image, to add that label. Right-click a yellow point to edit or delete it'
                     : 'Press a shortcut key to approve or fix'}
                 </span>
               </CardHeader>
