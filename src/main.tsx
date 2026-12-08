@@ -35,6 +35,7 @@ import {
 import InfoTagTask from './InfoTagTask';
 import JollyResults from './JollyResults';
 import { LocationLoader } from './LocationLoader';
+import TestResultView from './Testing/TestResultView';
 import Permissions from './Permissions.tsx';
 import ProjectView from './ProjectView';
 import QCReviewTask from './QCReviewTask';
@@ -234,6 +235,10 @@ const router = createBrowserRouter([
       {
         path: 'testing',
         element: <Testing />,
+      },
+      {
+        path: 'test-results/:testResultId',
+        element: <TestResultView />,
       },
     ],
   },

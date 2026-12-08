@@ -121,19 +121,21 @@ export default function MapLibreLightViewer({
       });
 
       map.on('click', (e) => {
-        const feature = map.queryRenderedFeatures(e.point, {
-          layers: [LAYER_POINTS],
-        })[0];
-        if (!feature) return;
-        const annotation = annotationsRef.current.find(
-          (a) => a.id === (feature.properties as any).id,
+        // Every marker under the click, so stacked markers all show.
+        const ids = new Set(
+          map
+            .queryRenderedFeatures(e.point, { layers: [LAYER_POINTS] })
+            .map((feature) => feature.properties?.id as string),
         );
+        const hits = annotationsRef.current.filter((a) => ids.has(a.id));
+        const annotation = hits[0];
         if (!annotation) return;
         popupRef.current?.remove();
-        if (annotation.popupLines?.length) {
+        const popupLines = hits.flatMap((a) => a.popupLines ?? []);
+        if (popupLines.length) {
           const div = document.createElement('div');
           div.style.color = '#333';
-          annotation.popupLines.forEach((text) => {
+          popupLines.forEach((text) => {
             const row = document.createElement('div');
             row.textContent = text;
             div.appendChild(row);
