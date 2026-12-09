@@ -54,6 +54,7 @@ export type SampleJob = {
   queueTag: string;
   batchSize: number;
   zoom: number | null;
+  skipLocationWithAnnotations?: boolean;
   // Sampling progress, carried across invocations.
   seed: string;
   launchNo: number;
@@ -81,6 +82,8 @@ export type SampleSummary = {
   step?: string;
   error?: string;
   job?: SampleJob;
+  // Applies to the running queue.
+  skipLocationWithAnnotations?: boolean;
   // Tiles nobody had reviewed when the sample was last worked out.
   unreviewedTiles: number;
   evaluatedAt?: string;

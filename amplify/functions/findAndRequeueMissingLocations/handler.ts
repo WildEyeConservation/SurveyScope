@@ -354,10 +354,11 @@ async function processQueue(queue: QueueRecord): Promise<number> {
 
   // Step 5-6: Work out which launched locations still need a look
   const isFalseNegatives = queue.name === 'False Negatives';
+  const sampleTiles = isFalseNegatives
+    ? await pendingSampleTiles(queue.annotationSetId!, launchedLocationIds)
+    : null;
   const missingLocationIds =
-    (isFalseNegatives
-      ? await pendingSampleTiles(queue.annotationSetId!, launchedLocationIds)
-      : null) ??
+    sampleTiles?.ids ??
     (await missingByObservations(queue, launchedLocations, launchedLocationIds));
 
   if (missingLocationIds.length === 0) {
@@ -379,7 +380,12 @@ async function processQueue(queue: QueueRecord): Promise<number> {
   });
 
   // A false-negative tile is a sample of ground; marks must stay inside it.
-  await requeueLocations(queue, missingLocationIds, !isFalseNegatives);
+  await requeueLocations(
+    queue,
+    missingLocationIds,
+    !isFalseNegatives,
+    sampleTiles?.skipLocationWithAnnotations ?? false
+  );
 
   // Step 8: Update queue record
   await executeGraphql(updateQueue, {
@@ -407,24 +413,46 @@ async function processQueue(queue: QueueRecord): Promise<number> {
 async function pendingSampleTiles(
   annotationSetId: string,
   launchedLocationIds: string[]
-): Promise<string[] | null> {
+): Promise<{ ids: string[]; skipLocationWithAnnotations: boolean } | null> {
   const table = process.env.FALSE_NEGATIVE_SAMPLES_TABLE;
   if (!table) return null;
   const samples = createSampleStore(sampleDb, table);
-  if (!(await samples.getSummary(annotationSetId))) return null;
-  const pending = new Set<string>();
+  const summary = await samples.getSummary(annotationSetId);
+  if (!summary) return null;
+  const skipLocationWithAnnotations = summary.skipLocationWithAnnotations ?? false;
+  const pending = new Map<string, Location>();
   for await (const page of samples.rowPages(annotationSetId)) {
     for (const row of page) {
-      if (row.status === 'pending') pending.add(row.tileId);
+      if (row.status !== 'pending') continue;
+      pending.set(row.tileId, {
+        locationId: row.tileId,
+        imageId: row.imageId,
+        x: row.x,
+        y: row.y,
+        width: row.width,
+        height: row.height,
+      });
     }
   }
-  const missing = launchedLocationIds.filter((id) => pending.has(id));
+  let missing = launchedLocationIds.filter((id) => pending.has(id));
+  let annotatedCount = 0;
+  if (skipLocationWithAnnotations && missing.length > 0) {
+    // False-negative finds also count.
+    const annotated = await fetchAnnotatedLocationIds(
+      missing.map((id) => pending.get(id)!),
+      annotationSetId
+    );
+    annotatedCount = annotated.size;
+    missing = missing.filter((id) => !annotated.has(id));
+  }
   console.log('Computed missing sample tiles', {
     annotationSetId,
     launched: launchedLocationIds.length,
+    skipLocationWithAnnotations,
+    annotatedCount,
     missingCount: missing.length,
   });
-  return missing;
+  return { ids: missing, skipLocationWithAnnotations };
 }
 
 async function missingByObservations(
@@ -660,7 +688,8 @@ async function fetchObservedLocationIds(annotationSetId: string): Promise<Set<st
 async function requeueLocations(
   queue: QueueRecord,
   locationIds: string[],
-  allowOutside = true
+  allowOutside = true,
+  skipLocationWithAnnotations = false
 ): Promise<void> {
   const queueType = await getQueueType(queue.url);
   const groupId = randomUUID();
@@ -686,7 +715,7 @@ async function requeueLocations(
         queueId: queue.id,
         allowOutside,
         taskTag: queue.tag ?? queue.name,
-        skipLocationWithAnnotations: false,
+        skipLocationWithAnnotations,
         isRequeued: true,
       });
 
