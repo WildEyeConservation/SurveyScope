@@ -14,7 +14,13 @@ import {
   unknownFields,
   type RowScope,
 } from '../../../shared/rowSources';
-import { decodeCursor, joinRows, readChunk } from './core';
+import {
+  decodeCursor,
+  decodePartitionedCursor,
+  joinRows,
+  readChunk,
+  readPartitionedChunk,
+} from './core';
 
 const db = DynamoDBDocumentClient.from(new DynamoDBClient({}));
 const tables = JSON.parse(process.env.ROW_CHUNK_TABLES!) as Record<
@@ -73,6 +79,15 @@ async function batchGet(
 
 export const handler: GetRowChunkHandler = async (event) => {
   const { scopeId, cursor, beginsWith } = event.arguments;
+  const partitionKeys = event.arguments.partitionKeys
+    ? Array.from(
+        new Set(
+          event.arguments.partitionKeys.filter(
+            (key): key is string => typeof key === 'string' && key.length > 0,
+          ),
+        ),
+      )
+    : undefined;
   const numeric = event.arguments.between?.filter(
     (bound): bound is number => typeof bound === 'number',
   );
@@ -90,11 +105,24 @@ export const handler: GetRowChunkHandler = async (event) => {
   const unknown = unknownFields(source, requested);
   if (unknown.length)
     throw new Error(`Unsupported fields: ${unknown.join(', ')}`);
-  if ((beginsWith != null || between) && !source.sortKey) {
-    throw new Error('This source has no sort key to filter on');
-  }
-  if (between && (between.length !== 2 || beginsWith != null)) {
-    throw new Error('between takes two bounds and excludes beginsWith');
+  const scopedOnSortKey = source.scopeOn === 'sortKey';
+  if (scopedOnSortKey) {
+    if (partitionKeys === undefined) {
+      throw new Error('partitionKeys is required for this source');
+    }
+    if (beginsWith != null || between) {
+      throw new Error('This source filters its sort key by scopeId');
+    }
+  } else {
+    if (partitionKeys !== undefined) {
+      throw new Error('This source does not accept partitionKeys');
+    }
+    if ((beginsWith != null || between) && !source.sortKey) {
+      throw new Error('This source has no sort key to filter on');
+    }
+    if (between && (between.length !== 2 || beginsWith != null)) {
+      throw new Error('between takes two bounds and excludes beginsWith');
+    }
   }
 
   const projectId = await projectOf(source.scope, scopeId);
@@ -108,6 +136,64 @@ export const handler: GetRowChunkHandler = async (event) => {
   const names = Object.fromEntries(
     projected.map((name, i) => [`#f${i}`, name]),
   );
+  const join = joined.length ? source.join : undefined;
+  const attachJoined = async (
+    page: {
+      Items?: Record<string, unknown>[];
+      LastEvaluatedKey?: Record<string, unknown>;
+    },
+  ) => {
+    if (!join || !page.Items) return page;
+    return {
+      ...page,
+      // A reference may point outside the authorized project.
+      Items: await joinRows(
+        page.Items,
+        join,
+        joined,
+        (ids) => batchGet(join.model, ids, joined),
+        (item) => item.projectId === projectId,
+      ),
+    };
+  };
+
+  // AppSync caps resolver responses at 5 MB and requests at 30 s.
+  if (scopedOnSortKey) {
+    return readPartitionedChunk(
+      async (partitionKey, startKey, limit) => {
+        const page = await db.send(
+          new QueryCommand({
+            TableName: tables[source.model],
+            IndexName: source.index,
+            KeyConditionExpression: '#pk = :pk AND #sk = :scope',
+            ExpressionAttributeValues: {
+              ':pk': partitionKey,
+              ':scope': scopeId,
+            },
+            ExclusiveStartKey: startKey,
+            Limit: limit,
+            ProjectionExpression: Object.keys(names).join(', '),
+            ExpressionAttributeNames: {
+              ...names,
+              '#pk': source.partitionKey,
+              '#sk': source.sortKey!,
+            },
+          }),
+        );
+        return attachJoined(page);
+      },
+      source,
+      partitionKeys!,
+      decodePartitionedCursor(source, scopeId, partitionKeys!, cursor),
+      requested,
+      {
+        maxPayloadBytes: 4_000_000,
+        rowTarget: 80_000,
+        readDeadlineMs: 15_000,
+      },
+    );
+  }
+
   const values: Record<string, unknown> = { ':scope': scopeId };
   let condition = '#pk = :scope';
   if (beginsWith != null && source.sortKey) {
@@ -118,9 +204,7 @@ export const handler: GetRowChunkHandler = async (event) => {
     values[':low'] = between[0];
     values[':high'] = between[1];
   }
-  const join = joined.length ? source.join : undefined;
 
-  // AppSync caps resolver responses at 5 MB and requests at 30 s.
   return readChunk(
     async (startKey, limit) => {
       const page = await db.send(
@@ -141,18 +225,7 @@ export const handler: GetRowChunkHandler = async (event) => {
           },
         }),
       );
-      if (!join || !page.Items) return page;
-      return {
-        ...page,
-        // A reference may point outside the authorized project.
-        Items: await joinRows(
-          page.Items,
-          join,
-          joined,
-          (ids) => batchGet(join.model, ids, joined),
-          (item) => item.projectId === projectId,
-        ),
-      };
+      return attachJoined(page);
     },
     source,
     decodeCursor(source, scopeId, cursor),

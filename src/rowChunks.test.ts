@@ -326,3 +326,126 @@ test('flattens joined fields when paginating', async () => {
     console.warn = warn;
   }
 });
+
+test('deduplicates partitionKeys and skips querying when empty', async () => {
+  const calls: unknown[] = [];
+  const packAnnotations = (rows: Record<string, unknown>[]) =>
+    gzipSync(
+      JSON.stringify(
+        encodeRows(rows, ROW_SOURCES.annotationsByImageIdAndSetId.fields, [
+          'id',
+          'imageId',
+          'x',
+        ]),
+      ),
+    ).toString('base64');
+  const client = {
+    queries: {
+      getRowChunk: async (input: unknown) => {
+        calls.push(input);
+        return {
+          data: JSON.stringify({
+            data: packAnnotations([{ id: 'a1', imageId: 'img-1', x: 42 }]),
+            count: 1,
+            cursor: null,
+          }),
+        };
+      },
+    },
+  };
+  assert.deepEqual(
+    await loadRows(
+      client,
+      'annotationsByImageIdAndSetId',
+      'set-1',
+      ['imageId', 'x'],
+      {
+        partitionKeys: [],
+      },
+    ),
+    [],
+  );
+  assert.equal(calls.length, 0);
+
+  const rows = await loadRows(
+    client,
+    'annotationsByImageIdAndSetId',
+    'set-1',
+    ['imageId', 'x'],
+    { partitionKeys: ['img-1', 'img-2', 'img-1'] },
+  );
+  assert.deepEqual(rows, [{ id: 'a1', imageId: 'img-1', x: 42 }]);
+  assert.deepEqual(calls, [
+    {
+      source: 'annotationsByImageIdAndSetId',
+      scopeId: 'set-1',
+      fields: ['imageId', 'x'],
+      partitionKeys: ['img-1', 'img-2'],
+      cursor: undefined,
+    },
+  ]);
+});
+
+test('falls back to per-partition model queries for sort-key-scoped sources', async () => {
+  const warn = console.warn;
+  console.warn = () => {};
+  try {
+    const calls: unknown[][] = [];
+    const client = {
+      queries: {},
+      models: {
+        Annotation: {
+          annotationsByImageIdAndSetId: async (...args: unknown[]) => {
+            calls.push(args);
+            const { imageId } = args[0] as { imageId: string };
+            return {
+              data: [{ id: `ann-${imageId}`, imageId, x: 10 }],
+              nextToken: null,
+            };
+          },
+        },
+      },
+    };
+    const progress: number[] = [];
+    const rows = await loadRows(
+      client,
+      'annotationsByImageIdAndSetId',
+      'set-1',
+      ['imageId', 'x'],
+      {
+        partitionKeys: ['img-1', 'img-2', 'img-1'],
+        onProgress: (count) => progress.push(count),
+      },
+    );
+    assert.deepEqual(rows, [
+      { id: 'ann-img-1', imageId: 'img-1', x: 10 },
+      { id: 'ann-img-2', imageId: 'img-2', x: 10 },
+    ]);
+    assert.deepEqual(progress, [1, 2]);
+    assert.equal(calls.length, 2);
+    assert.deepEqual(calls[0][0], {
+      imageId: 'img-1',
+      setId: { eq: 'set-1' },
+    });
+    assert.deepEqual((calls[0][1] as { selectionSet: string[] }).selectionSet, [
+      'id',
+      'imageId',
+      'x',
+    ]);
+  } finally {
+    console.warn = warn;
+  }
+});
+
+test('rejects missing partitionKeys for sort-key-scoped sources instead of falling back to empty', async () => {
+  await assert.rejects(
+    loadRows({ queries: {} }, 'annotationsByImageIdAndSetId', 'set-1', ['x']),
+    /requires partitionKeys/,
+  );
+  await assert.rejects(
+    loadRows({ queries: {} }, 'imagesByProjectId', 'p', ['width'], {
+      partitionKeys: ['img-1'],
+    }),
+    /does not accept partitionKeys/,
+  );
+});

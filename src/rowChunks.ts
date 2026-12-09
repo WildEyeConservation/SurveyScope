@@ -1,3 +1,4 @@
+import pLimit from 'p-limit';
 import { decodeRows, type RowChunk } from '../shared/rowChunk';
 import {
   chunkFields,
@@ -9,11 +10,15 @@ import {
 } from '../shared/rowSources';
 import { fetchAllPaginatedResults } from './utils';
 
+// Keep GraphQL request payloads well under AppSync's 1 MB limit.
+const MAX_PARTITION_KEYS_PER_REQUEST = 1000;
+
 type ChunkQuery = (
   input: {
     source: string;
     scopeId: string;
     fields: string[];
+    partitionKeys?: string[];
     beginsWith?: string;
     between?: [number, number];
     betweenText?: [string, string];
@@ -30,6 +35,8 @@ interface ChunkPage {
 
 export interface RowQueryOptions {
   signal?: AbortSignal;
+  // Partition keys to query when the source scopes on its sort key.
+  partitionKeys?: readonly string[];
   // Prefix of the source's sort key, e.g. a detector name.
   beginsWith?: string;
   // Inclusive range of the sort key.
@@ -58,6 +65,23 @@ async function gunzipJson(base64: string): Promise<RowChunk> {
   return new Response(stream).json();
 }
 
+function resolvePartitionKeys(
+  name: RowSourceName,
+  partitionKeys: readonly string[] | undefined,
+): string[] | undefined {
+  const source = ROW_SOURCES[name] as RowSource;
+  if (source.scopeOn === 'sortKey') {
+    if (partitionKeys === undefined) {
+      throw new Error(`${name} requires partitionKeys`);
+    }
+    return Array.from(new Set(partitionKeys));
+  }
+  if (partitionKeys !== undefined) {
+    throw new Error(`${name} does not accept partitionKeys`);
+  }
+  return undefined;
+}
+
 // Resolves false when the deployed API has no chunk query.
 export async function forEachRowChunk<
   S extends RowSourceName,
@@ -68,41 +92,60 @@ export async function forEachRowChunk<
   scopeId: string,
   fields: readonly F[],
   onRows: (rows: RowOf<S, F>[]) => void,
-  { signal, beginsWith, between }: RowQueryOptions = {},
+  { signal, partitionKeys, beginsWith, between }: RowQueryOptions = {},
 ): Promise<boolean> {
+  const uniqueKeys = resolvePartitionKeys(source, partitionKeys);
   const query = resolveChunkQuery(client);
   if (!query) return false;
   const { fields: kinds } = ROW_SOURCES[source] as RowSource;
-  let cursor: string | null = null;
-  do {
-    const { data, errors } = await query(
-      {
-        source,
-        scopeId,
-        fields: [...fields],
-        ...(beginsWith === undefined ? {} : { beginsWith }),
-        ...(between === undefined
-          ? {}
-          : typeof between[0] === 'string'
-            ? { betweenText: between as [string, string] }
-            : { between: between as [number, number] }),
-        cursor: cursor ?? undefined,
-      },
-      { signal },
-    );
-    if (errors?.length) {
-      throw new Error(
-        errors.map((entry) => entry.message ?? 'Unknown error').join('; '),
-      );
+
+  const batches: (string[] | undefined)[] = [];
+  if (uniqueKeys !== undefined) {
+    if (uniqueKeys.length === 0) return true;
+    for (
+      let i = 0;
+      i < uniqueKeys.length;
+      i += MAX_PARTITION_KEYS_PER_REQUEST
+    ) {
+      batches.push(uniqueKeys.slice(i, i + MAX_PARTITION_KEYS_PER_REQUEST));
     }
-    const page = (typeof data === 'string' ? JSON.parse(data) : data) as
-      ChunkPage | undefined;
-    if (!page) throw new Error(`Empty ${source} chunk response`);
-    const chunk = await gunzipJson(page.data);
-    signal?.throwIfAborted();
-    onRows(decodeRows(chunk, kinds) as RowOf<S, F>[]);
-    cursor = page.cursor;
-  } while (cursor);
+  } else {
+    batches.push(undefined);
+  }
+
+  for (const batch of batches) {
+    let cursor: string | null = null;
+    do {
+      const { data, errors } = await query(
+        {
+          source,
+          scopeId,
+          fields: [...fields],
+          ...(batch === undefined ? {} : { partitionKeys: batch }),
+          ...(beginsWith === undefined ? {} : { beginsWith }),
+          ...(between === undefined
+            ? {}
+            : typeof between[0] === 'string'
+              ? { betweenText: between as [string, string] }
+              : { between: between as [number, number] }),
+          cursor: cursor ?? undefined,
+        },
+        { signal },
+      );
+      if (errors?.length) {
+        throw new Error(
+          errors.map((entry) => entry.message ?? 'Unknown error').join('; '),
+        );
+      }
+      const page = (typeof data === 'string' ? JSON.parse(data) : data) as
+        ChunkPage | undefined;
+      if (!page) throw new Error(`Empty ${source} chunk response`);
+      const chunk = await gunzipJson(page.data);
+      signal?.throwIfAborted();
+      onRows(decodeRows(chunk, kinds) as RowOf<S, F>[]);
+      cursor = page.cursor;
+    } while (cursor);
+  }
   return true;
 }
 
@@ -111,28 +154,58 @@ async function paginate(
   name: RowSourceName,
   scopeId: string,
   fields: readonly string[],
-  { signal, beginsWith, between }: RowQueryOptions,
+  { signal, partitionKeys, beginsWith, between }: RowQueryOptions,
   onProgress?: (count: number) => void,
 ): Promise<unknown[]> {
   const source = ROW_SOURCES[name] as RowSource;
   const models = (client as { models: Record<string, Record<string, never>> })
     .models;
-  const sortCondition =
-    beginsWith !== undefined ? { beginsWith } : between && { between };
   const selection = chunkFields(source, fields);
-  const rows = await fetchAllPaginatedResults<Record<string, unknown>>(
-    models[source.model][name],
-    {
-      [source.partitionKey]: scopeId,
-      ...(sortCondition && source.sortKey
-        ? { [source.sortKey]: sortCondition }
-        : {}),
-      selectionSet: selection,
-      limit: 10000,
-      signal,
-    },
-    onProgress,
-  );
+  let rows: Record<string, unknown>[];
+  if (source.scopeOn === 'sortKey') {
+    let fetched = 0;
+    const limit = pLimit(16);
+    const perKey = await Promise.all(
+      (partitionKeys ?? []).map((key) =>
+        limit(async () => {
+          signal?.throwIfAborted();
+          let keyCount = 0;
+          return fetchAllPaginatedResults<Record<string, unknown>>(
+            models[source.model][name],
+            {
+              [source.partitionKey]: key,
+              [source.sortKey!]: { eq: scopeId },
+              selectionSet: selection,
+              limit: 1000,
+              signal,
+            },
+            (count) => {
+              fetched += count - keyCount;
+              keyCount = count;
+              onProgress?.(fetched);
+            },
+          );
+        }),
+      ),
+    );
+    rows = perKey.flat();
+  } else {
+    const sortCondition =
+      beginsWith !== undefined ? { beginsWith } : between && { between };
+    rows = await fetchAllPaginatedResults<Record<string, unknown>>(
+      models[source.model][name],
+      {
+        [source.partitionKey]: scopeId,
+        ...(sortCondition && source.sortKey
+          ? { [source.sortKey]: sortCondition }
+          : {}),
+        selectionSet: selection,
+        limit: 10000,
+        signal,
+      },
+      onProgress,
+    );
+  }
   // Joined fields come back nested; chunks carry them flat.
   const nested = selection.filter((field) => field.includes('.'));
   if (!nested.length) return rows;
@@ -157,7 +230,10 @@ export async function loadRows<S extends RowSourceName, F extends FieldOf<S>>(
   fields: readonly F[],
   options: LoadRowsOptions = {},
 ): Promise<RowOf<S, F>[]> {
-  const { signal, onProgress, fallback } = options;
+  const partitionKeys = resolvePartitionKeys(source, options.partitionKeys);
+  if (partitionKeys?.length === 0) return [];
+  const resolved = partitionKeys ? { ...options, partitionKeys } : options;
+  const { signal, onProgress, fallback } = resolved;
   const rows: RowOf<S, F>[] = [];
   try {
     const loaded = await forEachRowChunk(
@@ -169,7 +245,7 @@ export async function loadRows<S extends RowSourceName, F extends FieldOf<S>>(
         for (const row of page) rows.push(row);
         onProgress?.(rows.length);
       },
-      options,
+      resolved,
     );
     if (loaded) return rows;
   } catch (error) {
@@ -178,7 +254,7 @@ export async function loadRows<S extends RowSourceName, F extends FieldOf<S>>(
   }
   const fallbackRows = fallback
     ? await fallback()
-    : await paginate(client, source, scopeId, fields, options, onProgress);
+    : await paginate(client, source, scopeId, fields, resolved, onProgress);
   return fallbackRows as RowOf<S, F>[];
 }
 
@@ -193,6 +269,9 @@ export async function streamRows<S extends RowSourceName, F extends FieldOf<S>>(
     fallback: (onRows: (rows: RowOf<S, F>[]) => void) => Promise<void>;
   },
 ): Promise<void> {
+  const partitionKeys = resolvePartitionKeys(source, options.partitionKeys);
+  if (partitionKeys?.length === 0) return;
+  const resolved = partitionKeys ? { ...options, partitionKeys } : options;
   let delivered = false;
   try {
     const loaded = await forEachRowChunk(
@@ -204,12 +283,12 @@ export async function streamRows<S extends RowSourceName, F extends FieldOf<S>>(
         delivered = true;
         onRows(rows);
       },
-      options,
+      resolved,
     );
     if (loaded) return;
   } catch (error) {
-    if (options.signal?.aborted || delivered) throw error;
+    if (resolved.signal?.aborted || delivered) throw error;
     console.warn(`${source} chunks failed, paginating instead`, error);
   }
-  await options.fallback(onRows);
+  await resolved.fallback(onRows);
 }
