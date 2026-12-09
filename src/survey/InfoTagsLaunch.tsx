@@ -5,6 +5,7 @@ import { useContext, useEffect, useMemo, useRef, useState } from 'react';
 import type { DataClient } from '../../amplify/shared/data-schema.generated';
 import type { Schema } from '../amplify/client-schema';
 import { GlobalContext, UserContext } from '../Context';
+import { isFalsePositiveName } from '../falsePositiveCategory';
 import { loadRows } from '../rowChunks';
 import { fetchAllPaginatedResults } from '../utils';
 import { logAdminAction } from '../utils/adminActionLogger';
@@ -144,7 +145,7 @@ export default function InfoTagsLaunch({
     Promise.all([categoriesPromise, annotationsPromise, infoTagsPromise])
       .then(([categoryRows, annotationRows, infoTagRows]) => {
         if (!mounted) return;
-        setCategories(categoryRows);
+        setCategories(categoryRows.filter((c) => !isFalsePositiveName(c.name)));
         setAnnotations(
           annotationRows.flatMap((row) =>
             row.categoryId && row.imageId

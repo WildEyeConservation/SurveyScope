@@ -14,6 +14,7 @@ import { chainsCrossTransect } from '../shared/herdLinking';
 import { outsideBoundaryFields } from './annotationBoundary';
 import { GlobalContext } from './Context';
 import { crossTransectFields } from './crossTransect';
+import { isFalsePositiveName } from './falsePositiveCategory';
 import { loadProjectImages } from './projectImages';
 import { loadRows } from './rowChunks';
 import { fetchAllPaginatedResults } from './utils';
@@ -141,6 +142,7 @@ const AnnotationCountModal: React.FC<Props> = ({
     for (const a of annotations) {
       if (primaryOnly && (a.objectId !== a.id || a.crossTransect)) continue;
       const category = categories.get(a.categoryId ?? '');
+      if (category && isFalsePositiveName(category.name)) continue;
       const key = category?.name ?? 'Unknown';
       const row = byLabel.get(key) ?? {
         name: category?.name ?? 'Unknown',

@@ -309,6 +309,10 @@ const schema = a
         object: a.belongsTo('Object', 'objectId'),
         reviewCatId: a.string(),
         reviewedBy: a.string(),
+        // Original annotator label before a post-hoc manual edit (e.g. in Explore).
+        originalCategoryId: a.id(),
+        correctedBy: a.string(),
+        correctedAt: a.datetime(),
         infoTags: a.hasMany('AnnotationInfoTag', 'annotationId'),
         infoTaggedBy: a.string(),
         infoTagRevision: a.integer(),

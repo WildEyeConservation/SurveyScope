@@ -23,6 +23,7 @@ import {
   SearchCheck,
   Undo2,
 } from 'lucide-react';
+import { isEligibleForQCSample } from '../shared/annotationCorrection';
 import {
   isAnnotationOnEffort,
   OUTSIDE_SURVEY_AREA,
@@ -31,12 +32,14 @@ import { QC_REVIEW_SOURCE } from '../shared/qcReviewSample';
 import { applyReviewMarkerStyle } from './activeMarkerStyle';
 import type { Schema } from './amplify/client-schema';
 import { isMarkedOutside, outsideBoundaryFields } from './annotationBoundary';
+import { canTrackCorrections } from './annotationCorrection';
 import {
   ContextMenuOverlay,
   type MenuState,
 } from './annotator/AnnotatorOverlays';
 import ChangeCategoryModal from './ChangeCategoryModal';
 import { GlobalContext, UserContext } from './Context';
+import { fetchChainMembers } from './exploreChainEdits';
 import {
   ensureFalsePositiveCategory,
   isFalsePositiveName,
@@ -191,6 +194,7 @@ export default function QCAnnotationReview({
       x: number;
       y: number;
       categoryId: string;
+      originalCategoryId: string | null;
       reviewCatId: string | null;
       reviewed: boolean;
       owner: string | null;
@@ -327,6 +331,7 @@ export default function QCAnnotationReview({
             'reviewCatId',
             'reviewedBy',
             'owner',
+            ...(canTrackCorrections() ? (['originalCategoryId'] as const) : []),
             ...outsideBoundaryFields<'id'>(),
           ],
         },
@@ -343,6 +348,11 @@ export default function QCAnnotationReview({
             x: a.x,
             y: a.y,
             categoryId: a.categoryId,
+            originalCategoryId:
+              'originalCategoryId' in a
+                ? ((a as { originalCategoryId?: string | null })
+                    .originalCategoryId ?? null)
+                : null,
             reviewCatId: a.reviewCatId ?? null,
             reviewed: !!a.reviewedBy,
             owner: a.owner ?? null,
@@ -440,15 +450,16 @@ export default function QCAnnotationReview({
         .filter((a) => !addedIds.has(a.id))
         .map((a) => {
           const reviewCatId = ownReviews[a.id] ?? a.reviewCatId;
+          const baseCatId = a.originalCategoryId ?? a.categoryId;
+          const activeCatId = reviewCatId ?? a.categoryId;
           return {
             type: 'Feature',
             properties: {
               label:
-                categories.find((c) => c.id === a.categoryId)?.name ??
-                'Unknown',
+                categories.find((c) => c.id === baseCatId)?.name ?? 'Unknown',
               reviewedLabel:
-                reviewCatId && reviewCatId !== a.categoryId
-                  ? (categories.find((c) => c.id === reviewCatId)?.name ??
+                activeCatId !== baseCatId
+                  ? (categories.find((c) => c.id === activeCatId)?.name ??
                     'Unknown')
                   : '',
               reviewed: a.reviewed || a.id in ownReviews,
@@ -933,18 +944,54 @@ export default function QCAnnotationReview({
     }
   }, [client, queueId]);
 
-  const fetchExistingReviewer = useCallback(async (): Promise<
-    string | null
-  > => {
-    try {
-      const { data } = await client.models.Annotation.get(
-        { id: annotation.id },
-        { selectionSet: ['id', 'reviewedBy'] },
+  const fetchExistingAnnotation = useCallback(async (): Promise<{
+    categoryId: string;
+    reviewedBy: string | null;
+    reviewCatId: string | null;
+    originalCategoryId: string | null;
+    correctedBy: string | null;
+    objectId: string | null;
+    oov: boolean | null;
+    source: string | null;
+  } | null> => {
+    const track = canTrackCorrections();
+    const { data, errors } = await client.models.Annotation.get(
+      { id: annotation.id },
+      {
+        selectionSet: [
+          'id',
+          'categoryId',
+          'reviewedBy',
+          'reviewCatId',
+          'objectId',
+          'oov',
+          'source',
+          ...(track ? (['originalCategoryId', 'correctedBy'] as const) : []),
+        ],
+      },
+    );
+    if (errors?.length) {
+      throw new Error(
+        `Failed to load annotation before review: ${errors
+          .map((e) => e.message)
+          .join('; ')}`,
       );
-      return data?.reviewedBy ?? null;
-    } catch {
-      return null;
     }
+    if (!data) return null;
+    const extra = data as {
+      originalCategoryId?: string | null;
+      correctedBy?: string | null;
+    };
+    return {
+      categoryId: data.categoryId,
+      reviewedBy: data.reviewedBy ?? null,
+      reviewCatId: data.reviewCatId ?? null,
+      objectId: data.objectId ?? null,
+      oov: data.oov ?? null,
+      source: data.source ?? null,
+      originalCategoryId: track ? (extra.originalCategoryId ?? null) : null,
+      correctedBy: track ? (extra.correctedBy ?? null) : null,
+    };
   }, [client, annotation.id]);
 
   // The SQS message must only be deleted once the review is durably stored.
@@ -952,29 +999,58 @@ export default function QCAnnotationReview({
   // task, losing the review silently instead of letting it be redelivered.
   const commitReview = useCallback(
     async (reviewCatId: string, falsePositive = false) => {
-      // Capture at the decision, before persistence or navigation adds latency.
-      const task = reviewWorkflowTask({
-        queueId,
-        annotationId: annotation.id,
-        originalCategoryId: annotation.categoryId,
-        reviewCategoryId: reviewCatId,
-        falsePositive: falsePositive || reviewCatId === existingFpCategory?.id,
-        visibleAt: visibleAtRef.current,
-        readyAt: readyAtRef.current,
-        submittedAt: Date.now(),
-      });
-      const existingReviewer = await fetchExistingReviewer();
+      const submittedAt = Date.now();
+      const existing = await fetchExistingAnnotation();
+      if (!existing) {
+        await ack?.();
+        return;
+      }
+      const existingReviewer = existing.reviewedBy;
       // Re-review by the same user is legitimate (an undo, or a redelivery
       // after a failed acknowledgement); another user's review is not.
       if (existingReviewer && existingReviewer !== user.userId) {
         await ack?.();
         return;
       }
+      // If manually edited or chain-relabelled after this queue message was
+      // created, ack without overwriting the newer edit.
+      if (!existingReviewer && !isEligibleForQCSample(existing)) {
+        await ack?.();
+        return;
+      }
 
+      const annotatorCategoryId =
+        existing.originalCategoryId ?? annotation.categoryId;
+      const isFpReview =
+        falsePositive || reviewCatId === existingFpCategory?.id;
+      const task = reviewWorkflowTask({
+        queueId,
+        annotationId: annotation.id,
+        originalCategoryId: annotatorCategoryId,
+        reviewCategoryId: reviewCatId,
+        falsePositive: isFpReview,
+        visibleAt: visibleAtRef.current,
+        readyAt: readyAtRef.current,
+        submittedAt,
+      });
+
+      const trackCorrections = canTrackCorrections();
+      const preserveOriginal =
+        trackCorrections &&
+        (Boolean(existing.originalCategoryId) ||
+          reviewCatId !== annotatorCategoryId);
+
+      // Only overwrite `categoryId` (and propagate to chain siblings) when the
+      // backend supports `originalCategoryId`; otherwise keep legacy behavior
+      // so the annotator's original label is never lost before backend deploy.
       const { data, errors } = await client.models.Annotation.update({
         id: annotation.id,
+        ...(trackCorrections ? { categoryId: reviewCatId } : {}),
         reviewCatId,
         reviewedBy: user.userId,
+        ...(preserveOriginal
+          ? { originalCategoryId: annotatorCategoryId }
+          : {}),
         x: markerPosition.x,
         y: markerPosition.y,
       });
@@ -988,6 +1064,47 @@ export default function QCAnnotationReview({
           }`,
         );
       }
+
+      // Propagate to unreviewed chain siblings on a real label change or a
+      // re-review (undo), never on a first Approve and never overwriting a
+      // sibling that already has its own direct review.
+      const shouldPropagate =
+        reviewCatId !== annotatorCategoryId || Boolean(existingReviewer);
+      if (trackCorrections && shouldPropagate && annotation.annotationSetId) {
+        try {
+          const members = await fetchChainMembers(
+            client,
+            {
+              id: annotation.id,
+              imageId: annotation.imageId,
+              setId: annotation.annotationSetId,
+              categoryId: annotatorCategoryId,
+              objectId: existing.objectId,
+              originalCategoryId: existing.originalCategoryId,
+            },
+            annotation.annotationSetId,
+          );
+          const others = members.filter(
+            (m) => m.id !== annotation.id && !m.reviewCatId,
+          );
+          if (others.length > 0) {
+            await Promise.all(
+              others.map((m) => {
+                if (m.categoryId === reviewCatId) return Promise.resolve();
+                const origId = m.originalCategoryId || m.categoryId;
+                return client.models.Annotation.update({
+                  id: m.id,
+                  categoryId: reviewCatId,
+                  originalCategoryId: origId,
+                });
+              }),
+            );
+          }
+        } catch (err) {
+          console.error('Failed to propagate review label across chain', err);
+        }
+      }
+
       recordOwnReview(annotation.id, reviewCatId);
 
       // Queue progress counts each annotation once; a re-review must not
@@ -1002,13 +1119,15 @@ export default function QCAnnotationReview({
     [
       client,
       annotation.id,
+      annotation.imageId,
+      annotation.annotationSetId,
       annotation.categoryId,
       queueId,
       existingFpCategory?.id,
       ack,
       user.userId,
       markerPosition,
-      fetchExistingReviewer,
+      fetchExistingAnnotation,
       incrementObservedCount,
       recordOwnReview,
     ],

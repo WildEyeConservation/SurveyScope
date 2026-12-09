@@ -74,6 +74,10 @@ export interface AnnotationWorkspaceProps {
   otherViews?: OtherViewsHandler;
   neighbourOverlaps?: NeighbourImageLookup;
   focus?: ViewerFocus;
+  /** Record originalCategoryId/correctedBy and move deletes to False Positive. */
+  trackCorrections?: boolean;
+  /** Show False Positive annotations on the image (hidden by default). */
+  showFalsePositives?: boolean;
 }
 
 export type OtherViewsTarget = {

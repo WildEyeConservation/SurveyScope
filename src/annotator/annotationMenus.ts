@@ -7,6 +7,8 @@ interface AnnotationMenuOptions {
   readonly: boolean;
   // Only offered on inside images, where marking changes anything.
   canMarkOutside?: boolean;
+  /** Already marked False Positive: deleting removes the row permanently. */
+  isFalsePositive?: boolean;
   onDelete: (annotation: ExtendedAnnotationType) => void;
   onUpdate: (annotation: ExtendedAnnotationType) => void;
   onChangeCategory: (annotation: ExtendedAnnotationType) => void;
@@ -16,6 +18,7 @@ export function buildAnnotationMenuItems({
   annotation,
   readonly,
   canMarkOutside = false,
+  isFalsePositive = false,
   onDelete,
   onUpdate,
   onChangeCategory,
@@ -27,7 +30,7 @@ export function buildAnnotationMenuItems({
   const items: ImageMenuItem[] = [];
   if (!annotation.shadow) {
     items.push({
-      text: 'Delete',
+      text: isFalsePositive ? 'Delete permanently' : 'Delete',
       callback: () => onDelete(annotation),
     });
   }

@@ -138,6 +138,18 @@ const indexAttribute = (queryField: string, fields: string[]) => ({
   properties: { name: queryField, queryField, fields }
 });
 
+introspection.models.Annotation.fields.originalCategoryId = scalarField(
+  'originalCategoryId',
+  'ID'
+);
+introspection.models.Annotation.fields.correctedBy = scalarField(
+  'correctedBy',
+  'String'
+);
+introspection.models.Annotation.fields.correctedAt = scalarField(
+  'correctedAt',
+  'AWSDateTime'
+);
 introspection.models.Annotation.fields.infoTaggedBy = scalarField(
   'infoTaggedBy',
   'String'

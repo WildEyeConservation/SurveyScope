@@ -4,9 +4,14 @@ import { Label } from '@/components/ui/label';
 import { NativeSelect } from '@/components/ui/native-select';
 import { useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { DataClient } from '../../amplify/shared/data-schema.generated';
+import { isEligibleForQCSample } from '../../shared/annotationCorrection';
 import { Schema } from '../amplify/client-schema';
+import { canTrackCorrections } from '../annotationCorrection';
 import { GlobalContext, UserContext } from '../Context';
-import { ensureFalsePositiveCategory } from '../falsePositiveCategory';
+import {
+  ensureFalsePositiveCategory,
+  isFalsePositiveName,
+} from '../falsePositiveCategory';
 import { loadRows } from '../rowChunks';
 import { useOwnerName } from '../useOwnerName';
 import { fetchAllPaginatedResults } from '../utils';
@@ -78,7 +83,11 @@ export default function QCReview({
     Array<{
       id: string;
       categoryId: string;
+      originalCategoryId: string | null;
       reviewCatId: string | null;
+      correctedBy: string | null;
+      oov: boolean | null;
+      source: string | null;
       owner: string | null;
     }>
   >([]);
@@ -108,10 +117,10 @@ export default function QCReview({
         catMap.set(a.categoryId, entry);
       }
       entry.total++;
-      if (!a.reviewCatId) entry.unreviewed++;
+      if (isEligibleForQCSample(a)) entry.unreviewed++;
     }
     return categories
-      .filter((c) => catMap.has(c.id))
+      .filter((c) => !isFalsePositiveName(c.name) && catMap.has(c.id))
       .map((c) => ({
         ...c,
         total: catMap.get(c.id)!.total,
@@ -127,8 +136,8 @@ export default function QCReview({
   }, [allAnnotations, selectedCategoryId]);
 
   const totalCount = categoryAnnotations.length;
-  const unreviewedCount = categoryAnnotations.filter(
-    (a) => !a.reviewCatId,
+  const unreviewedCount = categoryAnnotations.filter((a) =>
+    isEligibleForQCSample(a),
   ).length;
 
   // Distinct annotators who have annotations in the selected category
@@ -145,7 +154,9 @@ export default function QCReview({
   // Computed sample size (respects annotator filter)
   const filteredUnreviewedCount = useMemo(() => {
     if (!selectedCategoryId) return null;
-    let candidates = categoryAnnotations.filter((a) => !a.reviewCatId);
+    let candidates = categoryAnnotations.filter((a) =>
+      isEligibleForQCSample(a),
+    );
     if (selectedAnnotatorIds.length > 0) {
       const filterSet = new Set(selectedAnnotatorIds);
       candidates = candidates.filter((a) => a.owner && filterSet.has(a.owner));
@@ -512,7 +523,11 @@ async function fetchAnnotationsByAnnotationSet(
   Array<{
     id: string;
     categoryId: string;
+    originalCategoryId: string | null;
     reviewCatId: string | null;
+    correctedBy: string | null;
+    oov: boolean | null;
+    source: string | null;
     owner: string | null;
   }>
 > {
@@ -520,7 +535,16 @@ async function fetchAnnotationsByAnnotationSet(
     client,
     'annotationsByAnnotationSetId',
     annotationSetId,
-    ['categoryId', 'reviewCatId', 'owner'],
+    [
+      'categoryId',
+      'reviewCatId',
+      'oov',
+      'source',
+      'owner',
+      ...(canTrackCorrections()
+        ? (['originalCategoryId', 'correctedBy'] as const)
+        : []),
+    ],
     { onProgress },
   );
   return rows.flatMap((row) =>
@@ -529,7 +553,18 @@ async function fetchAnnotationsByAnnotationSet(
           {
             id: row.id,
             categoryId: row.categoryId,
+            originalCategoryId:
+              'originalCategoryId' in row
+                ? ((row as { originalCategoryId?: string | null })
+                    .originalCategoryId ?? null)
+                : null,
             reviewCatId: row.reviewCatId,
+            correctedBy:
+              'correctedBy' in row
+                ? ((row as { correctedBy?: string | null }).correctedBy ?? null)
+                : null,
+            oov: row.oov,
+            source: row.source,
             owner: row.owner,
           },
         ]

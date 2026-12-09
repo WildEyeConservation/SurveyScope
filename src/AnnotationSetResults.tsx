@@ -16,6 +16,10 @@ import {
 } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
+  formatAddedDuring,
+  formatAnnotationCsvReviewFields,
+} from '../shared/annotationCorrection';
+import {
   chainsMarkedOutside,
   createStratumAssigner,
   flatToRing,
@@ -30,6 +34,7 @@ import {
 } from '../shared/distanceSampling';
 import { chainsCrossTransect } from '../shared/herdLinking';
 import { outsideBoundaryFields } from './annotationBoundary';
+import { correctionFields } from './annotationCorrection';
 import { useUsers } from './apiInterface';
 import { GlobalContext } from './Context.tsx';
 import { crossTransectFields } from './crossTransect';
@@ -145,6 +150,9 @@ export default function AnnotationSetResults({
               'objectId',
               'reviewCatId',
               'reviewedBy',
+              ...correctionFields<
+                'originalCategoryId' | 'correctedBy' | 'correctedAt'
+              >(),
               'infoTaggedBy',
               ...outsideBoundaryFields<'outsideBoundary'>(),
               ...crossTransectFields<'crossTransect'>(),
@@ -267,23 +275,49 @@ export default function AnnotationSetResults({
       exportFromJSON({
         data: neutraliseCsvRows(
           annotations.map((anno, index) => {
+            const review = formatAnnotationCsvReviewFields({
+              categoryId: anno.categoryId,
+              originalCategoryId:
+                'originalCategoryId' in anno
+                  ? (anno as { originalCategoryId?: string | null })
+                      .originalCategoryId
+                  : null,
+              correctedBy:
+                'correctedBy' in anno
+                  ? (anno as { correctedBy?: string | null }).correctedBy
+                  : null,
+              reviewCatId: anno.reviewCatId,
+              reviewedBy: anno.reviewedBy,
+              categoryMap,
+              userMap,
+            });
             return {
-              category: categoryMap[anno.categoryId ?? ''] || 'Unknown',
-              image: anno.image.originalPath || 'Unknown',
-              transect: anno.image.transectId || 'Unknown',
-              stratum: anno.onEffort ? stratumName(anno.image) : 'None',
-              surveyArea: anno.onEffort ? 'inside' : 'outside',
-              timestamp: anno.image.timestamp,
-              latitude: anno.image.latitude,
-              longitude: anno.image.longitude,
-              obscured: anno.obscured ?? false,
+              // 1. Label, provenance, review & manual edits
+              finalCategory: review.finalCategory,
+              originalCategory: review.originalCategory,
               annotator: userMap[anno.owner ?? ''] || 'Unknown',
+              reviewCategory: review.reviewCategory,
+              reviewedBy: review.reviewedBy,
+              lastManualEditedBy: review.lastManualEditedBy,
+              addedDuring: formatAddedDuring(anno.source),
+              // 2. Sighting identity & attributes
               isPrimary:
                 anno.objectId === anno.id &&
                 !crossTransectChains.has(anno.objectId),
               crossTransect: crossTransectChains.has(anno.objectId ?? anno.id),
-              x: anno.x,
-              y: anno.y,
+              obscured: anno.obscured ?? false,
+              infoTags: formatInfoTagsForCsv(
+                infoTagsBySet[i].get(anno.id) ?? [],
+              ),
+              infoTaggedBy: userMap[anno.infoTaggedBy ?? ''],
+              // 3. Image, survey location & pixel coordinates
+              image: anno.image.originalPath || 'Unknown',
+              timestamp: anno.image.timestamp,
+              stratum: anno.onEffort ? stratumName(anno.image) : 'None',
+              transect: anno.image.transectId || 'Unknown',
+              surveyArea: anno.onEffort ? 'inside' : 'outside',
+              latitude: anno.image.latitude,
+              longitude: anno.image.longitude,
               ...(includeDistance
                 ? {
                     perpendicularDistanceM: formatDistance(
@@ -291,13 +325,8 @@ export default function AnnotationSetResults({
                     ),
                   }
                 : {}),
-              source: anno.source,
-              infoTags: formatInfoTagsForCsv(
-                infoTagsBySet[i].get(anno.id) ?? [],
-              ),
-              infoTaggedBy: userMap[anno.infoTaggedBy ?? ''],
-              reviewedBy: userMap[anno.reviewedBy ?? ''],
-              reviewedCategory: categoryMap[anno.reviewCatId ?? ''],
+              x: anno.x,
+              y: anno.y,
             };
           }),
         ),

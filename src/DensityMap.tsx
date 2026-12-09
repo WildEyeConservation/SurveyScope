@@ -43,6 +43,7 @@ import {
   heatIntensity,
   heatRadiusExpression,
 } from './densityHeat';
+import { isFalsePositiveName } from './falsePositiveCategory';
 import ImageViewerModal from './ImageViewerModal';
 import { formatInfoTagsForDisplay } from './infoTags';
 import type { OverlapImage } from './overlapReview/layout';
@@ -426,6 +427,20 @@ export default function DensityMap({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [transectInfo]);
 
+  const fpCategoryIds = useMemo(
+    () =>
+      new Set(
+        (projectCategories ?? [])
+          .filter((c) => isFalsePositiveName(c.name))
+          .map((c) => c.id),
+      ),
+    [projectCategories],
+  );
+  const showFalsePositives = useMemo(() => {
+    if (categoryNames.some((name) => isFalsePositiveName(name))) return true;
+    return categoryIds.some((id) => fpCategoryIds.has(id));
+  }, [categoryNames, categoryIds, fpCategoryIds]);
+
   // Extracted dependency keys (keeps the useMemo dep array statically checkable).
   const selectedUserKey = selectedUserIds.join(',');
   const categoryIdKey = categoryIds.join(',');
@@ -463,6 +478,10 @@ export default function DensityMap({
           if (!uid || !userIdSet.has(uid)) continue;
         }
         if (!a.category || !a.imageId) continue;
+        const isFp =
+          isFalsePositiveName(a.category.name) ||
+          fpCategoryIds.has(a.category.id);
+        if (!hasCatFilter && isFp) continue;
         if (
           hasCatFilter &&
           !catIdSet.has(a.category.id) &&
@@ -548,6 +567,10 @@ export default function DensityMap({
       if (!q.data) continue;
       for (const a of q.data.annotations) {
         if (!a.imageId || a.x == null || a.y == null) continue;
+        const isFp =
+          isFalsePositiveName(a.category?.name) ||
+          (a.categoryId != null && fpCategoryIds.has(a.categoryId));
+        if (!showFalsePositives && isFp) continue;
         const key = `${a.setId ?? q.data.annotationSetId}:${a.imageId}`;
         const points = out.get(key) ?? [];
         points.push({ x: a.x, y: a.y });
@@ -556,7 +579,7 @@ export default function DensityMap({
     }
     return out;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [annotationDataSig]);
+  }, [annotationDataSig, showFalsePositives, fpCategoryIds]);
 
   const sightingCounts = useMemo(() => {
     const out = new Map<string, Map<string, Map<string, number>>>();
@@ -1600,6 +1623,7 @@ export default function DensityMap({
               visible={viewerOpen}
               buffer={viewerOpen}
               neighbourOverlaps={imageMeta}
+              showFalsePositives={showFalsePositives}
               onStep={(delta) => {
                 const next =
                   reviewIds[reviewIds.indexOf(viewerImageId) + delta];

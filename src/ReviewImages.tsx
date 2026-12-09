@@ -31,6 +31,7 @@ import {
 } from './exploreViews/SurveyMinimap';
 import { cachedNeighbours } from './exploreViews/useImageNeighbours';
 import { useNarrowViewport } from './exploreViews/useNarrowViewport';
+import { isFalsePositiveName } from './falsePositiveCategory';
 import { insertVisit, keepCurrent } from './reviewImageList';
 import ReviewImageStage, { type StageSlot } from './ReviewImageStage';
 import { fileName, formatTime, type Point } from './reviewImageView';
@@ -102,6 +103,19 @@ export default function ReviewImages({
     () => new Map((categories ?? []).map((c) => [c.id, c])),
     [categories],
   );
+  const falsePositiveIds = useMemo(
+    () =>
+      new Set(
+        (categories ?? [])
+          .filter((c) => isFalsePositiveName(c.name))
+          .map((c) => c.id),
+      ),
+    [categories],
+  );
+  const showFalsePositives = useMemo(
+    () => categoryIds.some((id) => falsePositiveIds.has(id)),
+    [categoryIds, falsePositiveIds],
+  );
 
   const filterKey = [
     ...[categoryIds, userIds, infoTagNames, transectIds].map((list) =>
@@ -117,6 +131,10 @@ export default function ReviewImages({
     const byImage = new Map<string, Map<string, number>>();
     for (const a of annotationsQuery.data?.annotations ?? []) {
       if (!a.imageId || !a.categoryId) continue;
+      const isFp =
+        falsePositiveIds.has(a.categoryId) ||
+        isFalsePositiveName(a.category?.name);
+      if (isFp && !showFalsePositives) continue;
       if (categorySet.size && !categorySet.has(a.categoryId)) continue;
       if (falseNegativesOnly && !isFalseNegative(a)) continue;
       if (userSet.size && !userSet.has(extractUserIdFromOwner(a.owner) ?? ''))
@@ -151,18 +169,30 @@ export default function ReviewImages({
       sort === 'count' ? b.total - a.total : a.timestamp - b.timestamp,
     );
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [annotationsQuery.data, imagesById, filterKey, infoTagSig, sort]);
+  }, [
+    annotationsQuery.data,
+    imagesById,
+    filterKey,
+    infoTagSig,
+    sort,
+    falsePositiveIds,
+    showFalsePositives,
+  ]);
 
   const pointsByImage = useMemo(() => {
     const out = new Map<string, Point[]>();
     for (const a of annotationsQuery.data?.annotations ?? []) {
       if (!a.imageId || a.x == null || a.y == null) continue;
+      const isFp =
+        (a.categoryId != null && falsePositiveIds.has(a.categoryId)) ||
+        isFalsePositiveName(a.category?.name);
+      if (isFp && !showFalsePositives) continue;
       const points = out.get(a.imageId) ?? [];
       points.push({ x: a.x, y: a.y });
       out.set(a.imageId, points);
     }
     return out;
-  }, [annotationsQuery.data]);
+  }, [annotationsQuery.data, falsePositiveIds, showFalsePositives]);
 
   const rowIds = useMemo(() => rows.map((row) => row.id), [rows]);
   const rowById = useMemo(
@@ -543,6 +573,7 @@ export default function ReviewImages({
             focusFor={focusFor}
             rightInset={drawer && !narrow ? DRAWER_WIDTH : 0}
             shareHref={shareHref}
+            showFalsePositives={showFalsePositives}
           />
         ) : (
           <div className='flex h-full items-center justify-center gap-2 text-sm text-muted-foreground'>

@@ -1,8 +1,8 @@
 import type { DataClient } from '../amplify/shared/data-schema.generated';
+import { isFalsePositiveCategoryName } from '../shared/annotationCorrection';
 import { fetchAllPaginatedResults } from './utils';
 
-export const isFalsePositiveName = (name: string) =>
-  name.trim().toLowerCase() === 'false positive';
+export const isFalsePositiveName = isFalsePositiveCategoryName;
 
 export async function ensureFalsePositiveCategory(
   client: DataClient,

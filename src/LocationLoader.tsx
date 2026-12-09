@@ -48,6 +48,7 @@ export function LocationLoader() {
       {location && (
         <AnnotationWorkspace
           visible={true}
+          trackCorrections
           location={{ ...location, annotationSetId }}
           hideNavButtons
           allowOutside

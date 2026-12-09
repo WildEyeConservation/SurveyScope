@@ -24,6 +24,7 @@ import {
   MAX_QC_TOP_UP_ROUNDS,
   planQCTopUp,
 } from '../../../shared/qcReviewSample';
+import { isEligibleForQCSample } from '../../../shared/annotationCorrection';
 import {
   listQueues,
   observationsByAnnotationSetId,
@@ -869,9 +870,12 @@ type QCManifest = {
 const MAX_PENDING_ATTEMPTS = 3;
 
 type QCTopUpAnnotation = QCAnnotationForRequeue & {
+  originalCategoryId?: string | null;
   owner?: string | null;
   source?: string | null;
+  oov?: boolean | null;
   reviewCatId?: string | null;
+  correctedBy?: string | null;
   createdAt?: string | null;
 };
 
@@ -888,7 +892,7 @@ const annotationsByCategoryIdQuery = /* GraphQL */ `
       limit: $limit
       nextToken: $nextToken
     ) {
-      items { id imageId categoryId setId x y owner source reviewCatId createdAt }
+      items { id imageId categoryId originalCategoryId setId x y owner source oov reviewCatId correctedBy createdAt }
       nextToken
     }
   }
@@ -1205,10 +1209,14 @@ async function fetchUnreviewedQCAnnotations(
                 id: string;
                 imageId: string;
                 categoryId: string;
+                originalCategoryId?: string | null;
                 setId: string;
                 x: number;
                 y: number;
+                oov?: boolean | null;
+                source?: string | null;
                 reviewCatId?: string | null;
+                correctedBy?: string | null;
               } | null>;
               nextToken?: string | null;
             };
@@ -1222,8 +1230,8 @@ async function fetchUnreviewedQCAnnotations(
 
           const page = response.data?.annotationsByImageIdAndSetId;
           for (const item of page?.items || []) {
-            // Include only annotations that are in the manifest AND still unreviewed.
-            if (item && manifestSet.has(item.id) && !item.reviewCatId) {
+            // Include only annotations that are in the manifest AND still eligible for review.
+            if (item && manifestSet.has(item.id) && isEligibleForQCSample(item)) {
               unreviewed.push({
                 id: item.id,
                 imageId: item.imageId,

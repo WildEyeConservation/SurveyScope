@@ -14,6 +14,7 @@ export interface ChainAnnotation {
   imageId: string;
   objectId: string | null;
   categoryId: string;
+  originalCategoryId?: string | null;
   obscured: boolean;
   /** True for "out of view" rows — animal is on this image but not visible (placeholder x/y). */
   oov: boolean;

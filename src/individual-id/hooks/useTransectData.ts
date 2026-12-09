@@ -1,6 +1,7 @@
 import { useQuery } from '@tanstack/react-query';
 import { useContext, useMemo, useState } from 'react';
 import { GlobalContext, ProjectContext } from '../../Context';
+import { isFalsePositiveName } from '../../falsePositiveCategory';
 import { attachInfoTagsToAnnotations } from '../../infoTags';
 import type {
   AnnotationType,
@@ -192,11 +193,15 @@ export function useTransectData(input: UseTransectDataInput) {
       const categoriesResp =
         await client.models.Category.categoriesByAnnotationSetId(
           { annotationSetId: setId },
-          { selectionSet: ['id'], limit: 1000 },
+          { selectionSet: ['id', 'name'], limit: 1000 },
         );
       const categoryIds = (
-        (categoriesResp.data ?? []) as Array<{ id?: string | null }>
+        (categoriesResp.data ?? []) as Array<{
+          id?: string | null;
+          name?: string | null;
+        }>
       )
+        .filter((c) => !isFalsePositiveName(c?.name))
         .map((c) => c?.id)
         .filter((id): id is string => !!id);
       if (categoryId && !categoryIds.includes(categoryId)) {
@@ -427,11 +432,15 @@ async function fetchChainData(opts: {
     }
   }
 
-  // 7. Annotations — per-image, scoped to the set. Covers every category
-  //    so foreign-category informational markers still render.
+  // 7. Annotations — per-image, scoped to the set. Covers every non-FP
+  //    category so foreign-category informational markers still render.
   setProgress((p) => ({ ...p, phase: 'annotations' }));
-  const perImage = await Promise.all(
-    Array.from(allImageIds).map((imageId) =>
+  const [setCatsResp, ...perImage] = await Promise.all([
+    client.models.Category.categoriesByAnnotationSetId(
+      { annotationSetId: setId },
+      { selectionSet: ['id', 'name'], limit: 1000 },
+    ),
+    ...Array.from(allImageIds).map((imageId) =>
       fetchAllPaginatedResults<AnnotationType>(
         client.models.Annotation.annotationsByImageIdAndSetId,
         {
@@ -441,10 +450,21 @@ async function fetchChainData(opts: {
         },
       ),
     ),
+  ]);
+  const fpCategoryIds = new Set(
+    (
+      (setCatsResp.data ?? []) as Array<{
+        id?: string | null;
+        name?: string | null;
+      }>
+    )
+      .filter((c) => isFalsePositiveName(c?.name))
+      .map((c) => c?.id)
+      .filter((id): id is string => !!id),
   );
   const annotations = await attachInfoTagsToAnnotations(
     client,
-    perImage.flat(),
+    perImage.flat().filter((a) => !fpCategoryIds.has(a.categoryId)),
     setId,
   );
   setProgress((p) => ({ ...p, annotations: annotations.length }));

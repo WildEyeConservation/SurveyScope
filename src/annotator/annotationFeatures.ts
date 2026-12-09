@@ -159,16 +159,42 @@ export function buildAnnotationPopupLines(
   infoTags?: string[],
   outside?: boolean,
 ): string[] {
+  const userName = (id: string) =>
+    users.find((user) => user.id === id)?.name ?? 'Unknown';
+  const meta = annotation as ExtendedAnnotationType & {
+    originalCategoryId?: string | null;
+    correctedBy?: string | null;
+    reviewCatId?: string | null;
+    reviewedBy?: string | null;
+  };
   const lines = [`Label: ${categoryName(annotation.categoryId)}`];
+  if (
+    meta.originalCategoryId &&
+    meta.originalCategoryId !== annotation.categoryId
+  ) {
+    lines.push(`Original label: ${categoryName(meta.originalCategoryId)}`);
+  }
+  if (meta.correctedBy) {
+    lines.push(`Last manually edited by: ${userName(meta.correctedBy)}`);
+  }
+  if (meta.reviewCatId || meta.reviewedBy) {
+    const annotatorCatId = meta.originalCategoryId || annotation.categoryId;
+    const reviewer = meta.reviewedBy ? ` (${userName(meta.reviewedBy)})` : '';
+    if (meta.reviewCatId && meta.reviewCatId === annotatorCatId) {
+      lines.push(`Review: Approved${reviewer}`);
+    } else if (meta.reviewCatId) {
+      lines.push(`Review: ${categoryName(meta.reviewCatId)}${reviewer}`);
+    } else if (meta.reviewedBy) {
+      lines.push(`Reviewed by: ${userName(meta.reviewedBy)}`);
+    }
+  }
   if (outside) lines.push(OUTSIDE_SURVEY_AREA);
   if (infoTags?.length) {
     lines.push(`Info tags: ${formatInfoTagsForDisplay(infoTags)}`);
   }
   if (isFalseNegative(annotation)) lines.push('False Negative');
   lines.push(
-    `Created by: ${
-      users.find((user) => user.id === annotation.owner)?.name ?? 'Unknown'
-    }`,
+    `Created by: ${annotation.owner ? userName(annotation.owner) : 'Unknown'}`,
   );
   if (annotation.createdAt) lines.push(`Created at: ${annotation.createdAt}`);
   if (!annotation.objectId && annotation.proposedObjectId) {

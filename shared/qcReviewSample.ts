@@ -1,13 +1,21 @@
-// Never contains 'false-negative': false negative checks match substrings.
-export const QC_REVIEW_SOURCE = 'manual-qc-review';
+import {
+  isEligibleForQCSample,
+  QC_REVIEW_SOURCE,
+} from './annotationCorrection';
+
+export { QC_REVIEW_SOURCE };
 
 export const MAX_QC_TOP_UP_ROUNDS = 3;
 
 export type QCTopUpAnnotation = {
   id: string;
+  categoryId?: string | null;
+  originalCategoryId?: string | null;
   owner?: string | null;
   source?: string | null;
+  oov?: boolean | null;
   reviewCatId?: string | null;
+  correctedBy?: string | null;
   createdAt?: string | null;
 };
 
@@ -41,7 +49,7 @@ export function planQCTopUp<T extends QCTopUpAnnotation>({
   const target = Math.round(((poolSize + added) * samplePercent) / 100);
   const shortfall = Math.max(0, target - launchedIds.size);
   const candidates = inScope.filter(
-    (a) => !a.reviewCatId && !launchedIds.has(a.id),
+    (a) => isEligibleForQCSample(a) && !launchedIds.has(a.id),
   );
   return { added, shortfall, candidates };
 }

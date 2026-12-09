@@ -105,3 +105,41 @@ export function buildChainSplitPlan(
     updates,
   };
 }
+
+/**
+ * When deleting a single non-OOV primary root of a chain, re-roots surviving
+ * chain members onto the chronologically oldest real (non-OOV) survivor so an
+ * OOV placeholder never becomes the primary sighting counted by Jolly/CSV.
+ */
+export function planPrimaryDeletionReRoot(
+  annotations: AnnotationType[],
+  annotationId: string,
+  ageOf: (imageId: string) => ImageAge,
+  isOovRow: (annotation: AnnotationType) => boolean,
+): Array<{ id: string; patch: Partial<AnnotationType> }> {
+  const target = annotations.find((a) => a.id === annotationId);
+  if (!target || isOovRow(target)) return [];
+
+  const chainKey = target.objectId ?? target.id;
+  if (target.id !== chainKey) return [];
+
+  const survivors = annotations.filter(
+    (a) =>
+      a.id !== annotationId && (a.objectId === chainKey || a.id === chainKey),
+  );
+  if (survivors.length === 0) return [];
+
+  const realSurvivors = survivors.filter((a) => !isOovRow(a));
+  const pool = realSurvivors.length > 0 ? realSurvivors : survivors;
+
+  let oldest = pool[0];
+  for (let i = 1; i < pool.length; i++) {
+    if (isOlder(ageOf(pool[i].imageId), ageOf(oldest.imageId))) {
+      oldest = pool[i];
+    }
+  }
+
+  return survivors
+    .filter((a) => a.objectId !== oldest.id)
+    .map((a) => ({ id: a.id, patch: { objectId: oldest.id } }));
+}

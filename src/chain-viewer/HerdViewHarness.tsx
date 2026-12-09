@@ -10,8 +10,11 @@ import {
   useState,
 } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { buildCorrectionFields } from '../../shared/annotationCorrection';
 import ChangeCategoryModal from '../ChangeCategoryModal';
-import { GlobalContext, ProjectContext } from '../Context';
+import { GlobalContext, ProjectContext, UserContext } from '../Context';
+import { canTrackCorrections } from '../annotationCorrection';
+import { isFalsePositiveName } from '../falsePositiveCategory';
 import type { Lane } from '../individual-id/utils/lanes';
 import { loadProjectImages } from '../projectImages';
 import { loadRows } from '../rowChunks';
@@ -40,12 +43,14 @@ type ChainAnnotationRow = {
   imageId: string;
   objectId?: string | null;
   categoryId: string;
+  originalCategoryId?: string | null;
   obscured?: boolean | null;
   oov?: boolean | null;
   outsideBoundary?: boolean | null;
 };
 
 type GraphQLResponse = {
+  data?: unknown;
   errors?: { message?: string | null }[] | null;
 };
 
@@ -57,6 +62,9 @@ type UpdateAnnotationObscured = (input: {
 type UpdateAnnotationCategory = (input: {
   id: string;
   categoryId: string;
+  originalCategoryId?: string;
+  correctedBy?: string;
+  correctedAt?: string;
 }) => Promise<GraphQLResponse>;
 
 /**
@@ -68,6 +76,7 @@ type UpdateAnnotationCategory = (input: {
  */
 export function HerdViewHarness({ annotationSetId }: Props) {
   const { client } = useContext(GlobalContext)!;
+  const { user } = useContext(UserContext)!;
   const {
     categoriesHook: { data: categories },
     project,
@@ -106,6 +115,9 @@ export function HerdViewHarness({ annotationSetId }: Props) {
               'imageId',
               'objectId',
               'categoryId',
+              ...(canTrackCorrections()
+                ? (['originalCategoryId'] as const)
+                : []),
               'obscured',
               'oov',
               ...outsideBoundaryFields<'outsideBoundary'>(),
@@ -136,6 +148,7 @@ export function HerdViewHarness({ annotationSetId }: Props) {
             imageId: a.imageId,
             objectId: a.objectId ?? null,
             categoryId: a.categoryId,
+            originalCategoryId: a.originalCategoryId ?? null,
             obscured: !!a.obscured,
             oov: !!a.oov,
             outsideBoundary: !!a.outsideBoundary,
@@ -176,6 +189,7 @@ export function HerdViewHarness({ annotationSetId }: Props) {
   const categoryOptions = useMemo(
     () =>
       setCategories
+        .filter((c) => !isFalsePositiveName(c.name))
         .map((c) => ({ label: c.name, value: c.id }))
         .sort((a, b) => a.label.localeCompare(b.label)),
     [setCategories],
@@ -189,13 +203,22 @@ export function HerdViewHarness({ annotationSetId }: Props) {
     return m;
   }, [setCategories]);
 
-  const visibleAnnotations = useMemo(
+  const fpCategoryIds = useMemo(
     () =>
-      selectedCategory
-        ? annotations.filter((a) => a.categoryId === selectedCategory.value)
-        : annotations,
-    [annotations, selectedCategory],
+      new Set(
+        (categories ?? [])
+          .filter((c) => isFalsePositiveName(c.name))
+          .map((c) => c.id),
+      ),
+    [categories],
   );
+
+  const visibleAnnotations = useMemo(() => {
+    const active = annotations.filter((a) => !fpCategoryIds.has(a.categoryId));
+    return selectedCategory
+      ? active.filter((a) => a.categoryId === selectedCategory.value)
+      : active;
+  }, [annotations, selectedCategory, fpCategoryIds]);
 
   const annotationsByImage = useMemo(() => {
     const out: Record<string, ChainAnnotation[]> = {};
@@ -358,11 +381,9 @@ export function HerdViewHarness({ annotationSetId }: Props) {
     (annotationId: string): string[] => {
       const ids = new Set<string>([annotationId]);
       const target = annotations.find((a) => a.id === annotationId);
-      const chainKey = target?.objectId;
-      if (chainKey) {
-        for (const a of annotations) {
-          if (a.objectId === chainKey || a.id === chainKey) ids.add(a.id);
-        }
+      const chainKey = target?.objectId ?? annotationId;
+      for (const a of annotations) {
+        if (a.objectId === chainKey || a.id === chainKey) ids.add(a.id);
       }
       return Array.from(ids);
     },
@@ -394,10 +415,37 @@ export function HerdViewHarness({ annotationSetId }: Props) {
         if (a) beforeMap.set(aid, a);
       }
 
+      const track = canTrackCorrections();
+      const nowIso = new Date().toISOString();
+      const auditById = new Map<
+        string,
+        ReturnType<typeof buildCorrectionFields>
+      >();
+      if (track) {
+        for (const [aid, a] of beforeMap) {
+          auditById.set(
+            aid,
+            buildCorrectionFields({
+              currentCategoryId: a.categoryId,
+              nextCategoryId: newCategoryId,
+              existingOriginalCategoryId: a.originalCategoryId,
+              correctedBy: user.userId,
+              now: nowIso,
+            }),
+          );
+        }
+      }
+
       const apply = (list: ChainAnnotation[]) =>
-        list.map((a) =>
-          ids.has(a.id) ? { ...a, categoryId: newCategoryId } : a,
-        );
+        list.map((a) => {
+          if (!ids.has(a.id)) return a;
+          const audit = auditById.get(a.id);
+          return {
+            ...a,
+            categoryId: newCategoryId,
+            ...(audit ? { originalCategoryId: audit.originalCategoryId } : {}),
+          };
+        });
       const rollback = (list: ChainAnnotation[]) =>
         list.map((a) => beforeMap.get(a.id) ?? a);
 
@@ -409,13 +457,26 @@ export function HerdViewHarness({ annotationSetId }: Props) {
           .update as unknown as UpdateAnnotationCategory;
         const responses = await Promise.all(
           Array.from(ids).map((aid) =>
-            updateAnnotation({ id: aid, categoryId: newCategoryId }),
+            updateAnnotation({
+              id: aid,
+              categoryId: newCategoryId,
+              ...(auditById.get(aid) ?? {}),
+            }),
           ),
         );
-        const errors = responses.flatMap((response) => response?.errors ?? []);
-        if (errors.length) {
+        const failed = responses.filter(
+          (response) => !response?.data || response.errors?.length,
+        );
+        if (failed.length) {
           throw new Error(
-            errors.map((e) => e.message ?? 'Unknown GraphQL error').join('; '),
+            failed
+              .flatMap((response) =>
+                response?.errors?.length
+                  ? response.errors
+                  : [{ message: 'no row returned' }],
+              )
+              .map((e) => e.message ?? 'Unknown GraphQL error')
+              .join('; '),
           );
         }
       } catch (err) {
@@ -423,7 +484,7 @@ export function HerdViewHarness({ annotationSetId }: Props) {
         setAnnotations(rollback);
       }
     },
-    [annotations, client, labelChange],
+    [annotations, client, labelChange, user.userId],
   );
 
   // ---- Chain-tiles modal ----
