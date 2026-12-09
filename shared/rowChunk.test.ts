@@ -146,10 +146,14 @@ test('every source declares its key fields', () => {
   for (const [name, source] of Object.entries(ROW_SOURCES)) {
     assert.deepEqual(unknownFields(source, source.key), [], name);
     assert.ok(!source.key.some((field) => field === source.partitionKey), name);
-    if ('sortKey' in source)
+    if ('scopeOn' in source && source.scopeOn === 'sortKey') {
+      assert.ok('sortKey' in source, name);
+      assert.ok(!source.key.some((f) => f === source.sortKey), name);
+    } else if ('sortKey' in source) {
       assert.ok(
         source.key.some((f) => f === source.sortKey),
         name
       );
+    }
   }
 });

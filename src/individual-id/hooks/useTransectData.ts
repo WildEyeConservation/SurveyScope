@@ -1,7 +1,9 @@
 import { useQuery } from '@tanstack/react-query';
 import { useContext, useMemo, useState } from 'react';
+import type { DataClient } from '../../../amplify/shared/data-schema.generated';
 import { GlobalContext, ProjectContext } from '../../Context';
-import { attachInfoTagsToAnnotations } from '../../infoTags';
+import { fetchInfoTagDataForSet, infoTagNamesFor } from '../../infoTags';
+import { loadRows } from '../../rowChunks';
 import type {
   AnnotationType,
   CategoryType,
@@ -9,6 +11,58 @@ import type {
   ImageType,
 } from '../../schemaTypes';
 import { fetchAllPaginatedResults } from '../../utils';
+
+const TRANSECT_ANNOTATION_FIELDS = [
+  'imageId',
+  'categoryId',
+  'objectId',
+  'x',
+  'y',
+  'obscured',
+  'oov',
+  'owner',
+] as const;
+
+async function loadAnnotationsForImages(opts: {
+  client: DataClient;
+  projectId: string;
+  setId: string;
+  imageIds: string[];
+  onProgress?: (count: number) => void;
+  signal?: AbortSignal;
+}): Promise<AnnotationType[]> {
+  const { client, projectId, setId, imageIds, onProgress, signal } = opts;
+  if (imageIds.length === 0) return [];
+  const [rows, infoTagData] = await Promise.all([
+    loadRows(
+      client,
+      'annotationsByImageIdAndSetId',
+      setId,
+      TRANSECT_ANNOTATION_FIELDS,
+      {
+        partitionKeys: imageIds,
+        onProgress,
+        signal,
+      },
+    ),
+    fetchInfoTagDataForSet(client, setId),
+  ]);
+  const hasTags = infoTagData.nameById.size > 0;
+  return rows.flatMap((row) =>
+    row.imageId && row.categoryId && row.x !== null && row.y !== null
+      ? [
+          {
+            ...row,
+            setId,
+            projectId,
+            infoTags: hasTags
+              ? infoTagNamesFor(infoTagData, row.id)
+              : undefined,
+          } as unknown as AnnotationType,
+        ]
+      : [],
+  );
+}
 
 // Amplify's return type doesn't reflect custom selectionSets, so we type this explicitly.
 type ImageWithNeighbours = Pick<
@@ -104,7 +158,7 @@ export function useTransectData(input: UseTransectDataInput) {
     queryKey,
     enabled,
     staleTime: Infinity,
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       if (isChainMode) {
         return fetchChainData({
           client,
@@ -113,12 +167,41 @@ export function useTransectData(input: UseTransectDataInput) {
           categoryId: categoryId!,
           annotationSetId,
           setProgress,
+          signal,
         });
       }
-      setProgress({ phase: 'category', images: 0, annotations: 0 });
-      const categoryResp = await client.models.Category.get({
-        id: categoryId!,
-      });
+      setProgress({ phase: 'images', images: 0, annotations: 0 });
+      const [categoryResp, images, cameraResp] = await Promise.all([
+        client.models.Category.get({
+          id: categoryId!,
+        }),
+        fetchAllPaginatedResults<ImageType>(
+          client.models.Image.imagesByProjectIdAndTransectId,
+          {
+            projectId: project!.id,
+            transectId: { eq: transectId },
+            limit: 10000,
+            signal,
+            selectionSet: [
+              'id',
+              'width',
+              'height',
+              'originalPath',
+              'timestamp',
+              'cameraId',
+              'boundaryStatus',
+              'leftNeighbours.*',
+              'rightNeighbours.*',
+            ],
+          },
+          (n) => setProgress((p) => ({ ...p, images: n })),
+        ) as unknown as Promise<ImageWithNeighbours[]>,
+        client.models.Camera.camerasByProjectId(
+          { projectId: project!.id },
+          { selectionSet: ['id', 'name'], limit: 1000 },
+        ),
+      ]);
+
       const category = (categoryResp?.data ?? null) as CategoryType | null;
       const setId = annotationSetId ?? category?.annotationSetId ?? '';
       if (!setId) {
@@ -127,38 +210,11 @@ export function useTransectData(input: UseTransectDataInput) {
         );
       }
 
-      setProgress((p) => ({ ...p, phase: 'images' }));
-      const images = (await fetchAllPaginatedResults<ImageType>(
-        client.models.Image.imagesByProjectIdAndTransectId,
-        {
-          projectId: project!.id,
-          transectId: { eq: transectId },
-          limit: 10000,
-          selectionSet: [
-            'id',
-            'width',
-            'height',
-            'originalPath',
-            'timestamp',
-            'cameraId',
-            'boundaryStatus',
-            'leftNeighbours.*',
-            'rightNeighbours.*',
-          ],
-        },
-        (n) => setProgress((p) => ({ ...p, images: n })),
-      )) as unknown as ImageWithNeighbours[];
-
       const imagesById: Record<string, ImageType> = {};
       for (const img of images) {
         imagesById[img.id] = img as unknown as ImageType;
       }
 
-      setProgress((p) => ({ ...p, phase: 'cameras' }));
-      const cameraResp = await client.models.Camera.camerasByProjectId(
-        { projectId: project!.id },
-        { selectionSet: ['id', 'name'], limit: 1000 },
-      );
       const cameraNamesById: Record<string, string> = {};
       for (const c of (cameraResp.data ?? []) as Array<{
         id?: string | null;
@@ -167,7 +223,9 @@ export function useTransectData(input: UseTransectDataInput) {
         if (c?.id && c?.name) cameraNamesById[c.id] = c.name;
       }
 
-      const imageIds = new Set(images.map((i) => i.id));
+      const imageIds = new Set<string>(
+        images.map((i: ImageWithNeighbours) => i.id),
+      );
       const seen = new Set<string>();
       const rawNeighbours: ImageNeighbourType[] = [];
       for (const img of images) {
@@ -184,53 +242,16 @@ export function useTransectData(input: UseTransectDataInput) {
         }
       }
 
+      // All categories in the set, so other-category markers still render.
       setProgress((p) => ({ ...p, phase: 'annotations' }));
-      // Load every category in the set, then every annotation in each. The
-      // workflow filters to `categoryId`, but the maps also render the other
-      // categories as read-only informational markers so the user can see
-      // which animals have already been marked.
-      const categoriesResp =
-        await client.models.Category.categoriesByAnnotationSetId(
-          { annotationSetId: setId },
-          { selectionSet: ['id'], limit: 1000 },
-        );
-      const categoryIds = (
-        (categoriesResp.data ?? []) as Array<{ id?: string | null }>
-      )
-        .map((c) => c?.id)
-        .filter((id): id is string => !!id);
-      if (categoryId && !categoryIds.includes(categoryId)) {
-        categoryIds.push(categoryId);
-      }
-
-      const perCategoryCounts = new Array(categoryIds.length).fill(0);
-      const perCategory = await Promise.all(
-        categoryIds.map((cid, idx) =>
-          fetchAllPaginatedResults<AnnotationType>(
-            client.models.Annotation.annotationsByCategoryId,
-            {
-              categoryId: cid,
-              filter: { setId: { eq: setId } },
-              limit: 10000,
-            },
-            (n) => {
-              perCategoryCounts[idx] = n;
-              setProgress((p) => ({
-                ...p,
-                annotations: perCategoryCounts.reduce((s, c) => s + c, 0),
-              }));
-            },
-          ),
-        ),
-      );
-      const filteredAnnotations = perCategory
-        .flat()
-        .filter((a) => imageIds.has(a.imageId));
-      const annotations = await attachInfoTagsToAnnotations(
+      const annotations = await loadAnnotationsForImages({
         client,
-        filteredAnnotations,
+        projectId: project!.id,
         setId,
-      );
+        imageIds: Array.from(imageIds),
+        onProgress: (n) => setProgress((p) => ({ ...p, annotations: n })),
+        signal,
+      });
 
       const annotationsByImage: Record<string, AnnotationType[]> = {};
       for (const a of annotations) {
@@ -279,6 +300,7 @@ async function fetchChainData(opts: {
   setProgress: (
     next: LoadProgress | ((p: LoadProgress) => LoadProgress),
   ) => void;
+  signal?: AbortSignal;
 }): Promise<TransectData> {
   const {
     client,
@@ -287,6 +309,7 @@ async function fetchChainData(opts: {
     categoryId,
     annotationSetId,
     setProgress,
+    signal,
   } = opts;
 
   setProgress({ phase: 'category', images: 0, annotations: 0 });
@@ -430,24 +453,14 @@ async function fetchChainData(opts: {
   // 7. Annotations — per-image, scoped to the set. Covers every category
   //    so foreign-category informational markers still render.
   setProgress((p) => ({ ...p, phase: 'annotations' }));
-  const perImage = await Promise.all(
-    Array.from(allImageIds).map((imageId) =>
-      fetchAllPaginatedResults<AnnotationType>(
-        client.models.Annotation.annotationsByImageIdAndSetId,
-        {
-          imageId,
-          setId: { eq: setId },
-          limit: 1000,
-        },
-      ),
-    ),
-  );
-  const annotations = await attachInfoTagsToAnnotations(
+  const annotations = await loadAnnotationsForImages({
     client,
-    perImage.flat(),
+    projectId,
     setId,
-  );
-  setProgress((p) => ({ ...p, annotations: annotations.length }));
+    imageIds: Array.from(allImageIds),
+    onProgress: (n) => setProgress((p) => ({ ...p, annotations: n })),
+    signal,
+  });
 
   const annotationsByImage: Record<string, AnnotationType[]> = {};
   for (const a of annotations) {

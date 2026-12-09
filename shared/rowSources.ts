@@ -7,6 +7,8 @@ export interface RowSource {
   // The DynamoDB index name, which can differ from the query field.
   index: string;
   scope: RowScope;
+  // Defaults to 'partitionKey'; 'sortKey' requires callers to pass partitionKeys.
+  scopeOn?: 'partitionKey' | 'sortKey';
   partitionKey: string;
   sortKey?: string;
   // Every other attribute of the index's LastEvaluatedKey; always returned.
@@ -16,6 +18,25 @@ export interface RowSource {
   // Fields named `${prefix}.<attribute>` are read from `model` by `foreignKey`.
   join?: { prefix: string; model: string; foreignKey: string };
 }
+
+const ANNOTATION_FIELDS = {
+  id: 'str',
+  imageId: 'dict',
+  categoryId: 'dict',
+  objectId: 'dict',
+  x: 'num',
+  y: 'num',
+  source: 'dict',
+  oov: 'bool',
+  obscured: 'bool',
+  outsideBoundary: 'bool',
+  crossTransect: 'bool',
+  owner: 'dict',
+  reviewedBy: 'dict',
+  reviewCatId: 'dict',
+  infoTaggedBy: 'dict',
+  createdAt: 'str',
+} as const satisfies Record<string, ColumnKind>;
 
 export const ROW_SOURCES = {
   imagesByProjectId: {
@@ -47,24 +68,17 @@ export const ROW_SOURCES = {
     scope: 'annotationSet',
     partitionKey: 'setId',
     key: ['id'],
-    fields: {
-      id: 'str',
-      imageId: 'dict',
-      categoryId: 'dict',
-      objectId: 'dict',
-      x: 'num',
-      y: 'num',
-      source: 'dict',
-      oov: 'bool',
-      obscured: 'bool',
-      outsideBoundary: 'bool',
-      crossTransect: 'bool',
-      owner: 'dict',
-      reviewedBy: 'dict',
-      reviewCatId: 'dict',
-      infoTaggedBy: 'dict',
-      createdAt: 'str',
-    },
+    fields: ANNOTATION_FIELDS,
+  },
+  annotationsByImageIdAndSetId: {
+    model: 'Annotation',
+    index: 'annotationsByImageIdAndSetId',
+    scope: 'annotationSet',
+    scopeOn: 'sortKey',
+    partitionKey: 'imageId',
+    sortKey: 'setId',
+    key: ['id'],
+    fields: ANNOTATION_FIELDS,
   },
   annotationInfoTagsByAnnotationSetId: {
     model: 'AnnotationInfoTag',
