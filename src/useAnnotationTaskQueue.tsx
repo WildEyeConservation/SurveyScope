@@ -14,6 +14,7 @@ import type {
 import { primeTask } from './annotator/prefetchTask';
 import { TILE_VIEW_BOUNDS_SCALE } from './annotator/viewTiles';
 import { subscribeToSharedDefaultZoom } from './defaultZoomEvents';
+import { falseNegativeTileHasAnnotations } from './falseNegativeSkip';
 import { firstViewCheck } from './firstViewCheck';
 import { createLocationLeases } from './locationLeases';
 import { awaitLatest, dataOrThrow, retryUntilDone } from './retryUntilDone';
@@ -408,6 +409,16 @@ export default function useAnnotationTaskQueue() {
           limit: 10000,
         },
       );
+      if (message.isFalseNegatives) {
+        return falseNegativeTileHasAnnotations(allAnnotations, {
+          x: location.x,
+          y: location.y,
+          width: location.width,
+          height: location.height,
+        })
+          ? null
+          : hydratedTask;
+      }
       const hasAnnotationWithinLocation = allAnnotations
         .filter(
           (annotation) =>

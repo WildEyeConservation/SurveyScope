@@ -1507,6 +1507,7 @@ const schema = a
         source: a.string().required(),
         scopeId: a.string().required(),
         fields: a.string().array().required(),
+        partitionKeys: a.string().array(),
         beginsWith: a.string(),
         between: a.float().array(),
         betweenText: a.string().array(),
@@ -2043,6 +2044,7 @@ export type GetRowChunkHandler = MutationHandler<
     source: string;
     scopeId: string;
     fields: (string | null)[];
+    partitionKeys?: (string | null)[] | null;
     beginsWith?: string | null;
     between?: (number | null)[] | null;
     betweenText?: (string | null)[] | null;

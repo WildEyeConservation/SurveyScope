@@ -19,6 +19,7 @@ import {
   Banner,
   LaunchSummary,
   SettingRow,
+  SwitchRow,
 } from './launchParts';
 import { LoadingProgressCard } from './LoadingProgressCard';
 import { loadLocationCandidates } from './zoomPreview';
@@ -65,6 +66,8 @@ export default function FalseNegatives({
   const [batchSize, setBatchSize] = useState<number>(200);
   const [zoom, setZoom] = useState<number | undefined>(undefined);
   const [samplePercent, setSamplePercent] = useState<number>(5);
+  const [skipLocationsWithAnnotations, setSkipLocationsWithAnnotations] =
+    useState<boolean>(true);
 
   const [globalTileCount, setGlobalTileCount] = useState<number | null>(null);
   const [status, setStatus] = useState<FalseNegativesStatus | null>(null);
@@ -184,8 +187,16 @@ export default function FalseNegatives({
     samplePercent,
     batchSize,
     zoom,
+    skipLocationsWithAnnotations,
   });
-  settingsRef.current = { mode, queueTag, samplePercent, batchSize, zoom };
+  settingsRef.current = {
+    mode,
+    queueTag,
+    samplePercent,
+    batchSize,
+    zoom,
+    skipLocationsWithAnnotations,
+  };
   const pendingRef = useRef(pending);
   pendingRef.current = pending;
 
@@ -202,6 +213,7 @@ export default function FalseNegatives({
           queueTag: settings.queueTag,
           batchSize: settings.batchSize,
           zoom: settings.zoom ?? null,
+          skipLocationWithAnnotations: settings.skipLocationsWithAnnotations,
         };
         const remaining = pendingRef.current;
 
@@ -379,6 +391,12 @@ export default function FalseNegatives({
           disabled={busy}
         />
       </SettingRow>
+      <SwitchRow
+        label='Skip locations that already have annotations'
+        checked={skipLocationsWithAnnotations}
+        onChange={setSkipLocationsWithAnnotations}
+        disabled={busy}
+      />
       {sample && (
         <SettingRow
           label='Reset false negative data'

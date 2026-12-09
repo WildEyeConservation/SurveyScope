@@ -39,6 +39,7 @@ export interface FalseNegativesRequest {
   queueTag?: string;
   batchSize?: number;
   zoom?: number | null;
+  skipLocationWithAnnotations?: boolean;
 }
 
 type Operation = (

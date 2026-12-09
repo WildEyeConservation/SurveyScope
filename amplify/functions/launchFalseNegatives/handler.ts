@@ -208,6 +208,7 @@ type LaunchRequest = {
   queueTag?: string;
   batchSize?: number;
   zoom?: number | null;
+  skipLocationWithAnnotations?: boolean;
 };
 
 type WorkerEvent = { worker: true; annotationSetId: string; jobId: string };
@@ -334,6 +335,7 @@ async function startJob(event: AppSyncEvent, context: Context) {
     queueTag: request.queueTag || FALSE_NEGATIVES_QUEUE,
     batchSize: request.batchSize || 200,
     zoom: request.zoom ?? null,
+    skipLocationWithAnnotations: request.skipLocationWithAnnotations ?? false,
     seed: randomUUID(),
     launchNo: (summary?.launches.length ?? 0) + 1,
     threshold: 0,
@@ -800,7 +802,11 @@ async function runEnqueue(
     );
     job.queueId = queue.id;
     job.queueUrl = queue.url;
-    await saveJob(summary, job, 'Sending tiles to the job');
+    await samples.updateSummary(annotationSetId, {
+      job,
+      step: 'Sending tiles to the job',
+      skipLocationWithAnnotations: job.skipLocationWithAnnotations ?? false,
+    });
   }
   const { queueId, queueUrl } = job;
 
@@ -809,7 +815,14 @@ async function runEnqueue(
     : pending;
   for (let i = 0; i < remaining.length; i += 5000) {
     const slice = remaining.slice(i, i + 5000);
-    await sendTiles(queueUrl, queueId, slice, annotationSetId, job.queueTag);
+    await sendTiles(
+      queueUrl,
+      queueId,
+      slice,
+      annotationSetId,
+      job.queueTag,
+      job.skipLocationWithAnnotations ?? false,
+    );
     job.lastSk = slice[slice.length - 1].sk;
     job.enqueued += slice.length;
     await saveJob(
@@ -930,6 +943,7 @@ async function sendTiles(
   rows: SampleRow[],
   annotationSetId: string,
   queueTag: string,
+  skipLocationWithAnnotations: boolean,
 ) {
   const limit = pLimit(20);
   const batches: SampleRow[][] = [];
@@ -944,7 +958,7 @@ async function sendTiles(
             queueId,
             allowOutside: false,
             taskTag: queueTag,
-            skipLocationWithAnnotations: false,
+            skipLocationWithAnnotations,
           }),
         }));
         for (let attempt = 0; entries.length; attempt++) {
