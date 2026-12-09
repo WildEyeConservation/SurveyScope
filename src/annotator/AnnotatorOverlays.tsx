@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react';
+import { isFalsePositiveName } from '../falsePositiveCategory';
 import type { CategoryType } from '../schemaTypes';
 import { LabelPeek, toLabelRef } from '../species-notebook';
 import type { ImageMenuItem } from '../useImageMenuItems';
@@ -53,7 +54,10 @@ export function AnnotationLegendOverlay({
 }) {
   const [expanded, setExpanded] = useState(false);
   const sortedCategories = useMemo(
-    () => [...categories].sort((a, b) => a.name.localeCompare(b.name)),
+    () =>
+      categories
+        .filter((c) => !isFalsePositiveName(c.name))
+        .sort((a, b) => a.name.localeCompare(b.name)),
     [categories],
   );
   if (sortedCategories.length === 0) return null;

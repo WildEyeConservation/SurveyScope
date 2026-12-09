@@ -1,6 +1,7 @@
 import { useQuery } from '@tanstack/react-query';
 import { useContext, useMemo, useState } from 'react';
 import { GlobalContext, ProjectContext } from '../../Context';
+import { isFalsePositiveName } from '../../falsePositiveCategory';
 import { attachInfoTagsToAnnotations } from '../../infoTags';
 import type {
   AnnotationType,
@@ -149,10 +150,25 @@ export function usePairData(input: UsePairDataInput) {
       }
 
       setProgress((p) => ({ ...p, phase: 'category' }));
-      const categoryResp = await client.models.Category.get({
-        id: categoryId!,
-      });
+      const [categoryResp, setCatsResp] = await Promise.all([
+        client.models.Category.get({ id: categoryId! }),
+        client.models.Category.categoriesByAnnotationSetId(
+          { annotationSetId: annotationSetId! },
+          { selectionSet: ['id', 'name'], limit: 1000 },
+        ),
+      ]);
       const category = (categoryResp?.data ?? null) as CategoryType | null;
+      const fpCategoryIds = new Set(
+        (
+          (setCatsResp.data ?? []) as Array<{
+            id?: string | null;
+            name?: string | null;
+          }>
+        )
+          .filter((c) => isFalsePositiveName(c?.name))
+          .map((c) => c?.id)
+          .filter((id): id is string => !!id),
+      );
 
       setProgress((p) => ({ ...p, phase: 'annotations', annotations: 0 }));
       const [annsA, annsB] = await Promise.all([
@@ -165,9 +181,11 @@ export function usePairData(input: UsePairDataInput) {
           { imageId: img2.id, setId: { eq: annotationSetId! }, limit: 1000 },
         ),
       ]);
-      // Keep every category — the workflow filters to `categoryId`, but the
-      // maps also show the other categories as informational markers.
-      const pairAnnotations = [...annsA, ...annsB];
+      // Keep every non-False-Positive category — the workflow filters to
+      // `categoryId`, and the maps show other species as informational markers.
+      const pairAnnotations = [...annsA, ...annsB].filter(
+        (a) => !fpCategoryIds.has(a.categoryId),
+      );
       setProgress((p) => ({ ...p, annotations: pairAnnotations.length }));
 
       // Chain expansion: every chain root referenced by a pair-local
@@ -222,7 +240,10 @@ export function usePairData(input: UsePairDataInput) {
 
       const annotations = await attachInfoTagsToAnnotations(
         client,
-        [...pairAnnotations, ...chainExtras],
+        [
+          ...pairAnnotations,
+          ...chainExtras.filter((a) => !fpCategoryIds.has(a.categoryId)),
+        ],
         annotationSetId!,
       );
       const imagesById: Record<string, ImageType> = {

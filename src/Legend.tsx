@@ -3,6 +3,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { useContext } from 'react';
 import { ProjectContext } from './Context';
+import { isFalsePositiveName } from './falsePositiveCategory';
 import { LabelPeek, toLabelRef } from './species-notebook';
 import { formatShortcutKey } from './utils/hotkeys';
 
@@ -36,7 +37,10 @@ export function SideLegend({
     setCurrentCategory,
   } = useContext(ProjectContext)!;
   const cats = categoriesOverride ?? categories;
-  const legendCats = cats?.filter((c) => c.annotationSetId === annotationSetId);
+  const legendCats = cats?.filter(
+    (c) =>
+      c.annotationSetId === annotationSetId && !isFalsePositiveName(c.name),
+  );
 
   if (collapsed) {
     return (

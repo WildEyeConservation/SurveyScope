@@ -1,9 +1,16 @@
 import { useQueryClient } from '@tanstack/react-query';
 import { useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
+import {
+  buildCorrectionFields,
+  shouldMoveToFalsePositiveOnDelete,
+} from '../../shared/annotationCorrection';
 import ChangeCategoryModal from '../ChangeCategoryModal';
-import { GlobalContext, ProjectContext } from '../Context';
+import { GlobalContext, ProjectContext, UserContext } from '../Context';
+import { canTrackCorrections } from '../annotationCorrection';
+import { isFalsePositiveName } from '../falsePositiveCategory';
 import type { AnnotationType, CategoryType } from '../schemaTypes';
+import { useEnsureFalsePositiveCategory } from '../useEnsureFalsePositiveCategory';
 import { IndividualIdMapPair } from './IndividualIdMapPair';
 import { LinkAnnotationDialog } from './components/LinkAnnotationDialog';
 import { LoadingCard } from './components/LoadingCard';
@@ -15,6 +22,7 @@ import {
   buildChainSplitPlan,
   findDuplicateSameImageChainAnnotationIds,
   findSameImageAnnotationConflicts,
+  planPrimaryDeletionReRoot,
   type ChainSplitPlan,
 } from './utils/chains';
 import {
@@ -101,8 +109,17 @@ export function IndividualIdPairHarness({
   >({});
   const navigate = useNavigate();
   const { client } = useContext(GlobalContext)!;
+  const { user } = useContext(UserContext)!;
   const projectCtx = useContext(ProjectContext);
   const queryClient = useQueryClient();
+  const { resolveFalsePositiveCategoryId } = useEnsureFalsePositiveCategory({
+    client,
+    projectId: projectCtx?.project?.id ?? '',
+    annotationSetId,
+    group: (projectCtx?.project as any)?.organizationId ?? undefined,
+    categories: ((projectCtx as any)?.categoriesHook?.data ??
+      []) as CategoryType[],
+  });
   const pairData = usePairData({
     image1Id,
     image2Id,
@@ -359,6 +376,15 @@ export function IndividualIdPairHarness({
             }
           }
         }
+      } else if (target) {
+        reRootUpdates.push(
+          ...planPrimaryDeletionReRoot(
+            localAnnotations,
+            annotationId,
+            ageOf,
+            isOov,
+          ),
+        );
       }
 
       const applyDeleteAndReRoot = (
@@ -380,11 +406,41 @@ export function IndividualIdPairHarness({
         annotations: applyDeleteAndReRoot(old.annotations),
       }));
 
+      const track = canTrackCorrections();
+      const allCats: CategoryType[] =
+        (projectCtx as any)?.categoriesHook?.data ?? [];
+      const fpCats = new Set(
+        allCats.filter((c) => isFalsePositiveName(c.name)).map((c) => c.id),
+      );
+      const softDelete =
+        track &&
+        target != null &&
+        shouldMoveToFalsePositiveOnDelete(target, (cid) =>
+          Boolean(cid && fpCats.has(cid)),
+        );
+
       try {
-        const result: any = await client.models.Annotation.delete({
-          id: annotationId,
-        } as any);
-        await Promise.all(
+        let result: any;
+        if (softDelete && target) {
+          const fpCategoryId = await resolveFalsePositiveCategoryId();
+          const audit = buildCorrectionFields({
+            currentCategoryId: target.categoryId,
+            nextCategoryId: fpCategoryId,
+            existingOriginalCategoryId: (target as any).originalCategoryId,
+            correctedBy: user.userId,
+          });
+          result = await client.models.Annotation.update({
+            id: target.id,
+            categoryId: fpCategoryId,
+            objectId: target.id,
+            ...(audit ?? {}),
+          } as any);
+        } else {
+          result = await client.models.Annotation.delete({
+            id: annotationId,
+          } as any);
+        }
+        const reRootResults: any[] = await Promise.all(
           reRootUpdates.map((u) =>
             client.models.Annotation.update({
               id: u.id,
@@ -392,10 +448,21 @@ export function IndividualIdPairHarness({
             } as any),
           ),
         );
-        if (result && result.data == null && !result.errors?.length) {
-          console.warn(
-            'Annotation.delete returned null — likely an authorization issue (you may not own this row).',
-            { id: annotationId },
+        const failed = [result, ...reRootResults].filter(
+          (r) => !r?.data || r.errors?.length,
+        );
+        if (failed.length > 0) {
+          if (result && result.data == null && !result.errors?.length) {
+            console.warn(
+              'Annotation delete/update returned null — likely an authorization issue (you may not own this row).',
+              { id: annotationId },
+            );
+          }
+          throw new Error(
+            failed
+              .flatMap((r) => r?.errors ?? [{ message: 'no row returned' }])
+              .map((e: { message?: string }) => e.message ?? 'GraphQL error')
+              .join('; '),
           );
         }
       } catch (err) {
@@ -404,7 +471,15 @@ export function IndividualIdPairHarness({
         patchPairCache((old) => ({ ...old, annotations: before }));
       }
     },
-    [client, localAnnotations, pairData.data?.imagesById, patchPairCache],
+    [
+      client,
+      localAnnotations,
+      pairData.data?.imagesById,
+      patchPairCache,
+      projectCtx,
+      resolveFalsePositiveCategoryId,
+      user.userId,
+    ],
   );
 
   const handleToggleObscured = useCallback(
@@ -473,18 +548,29 @@ export function IndividualIdPairHarness({
     [setCategories],
   );
 
+  const fpCategoryIds = useMemo(
+    () =>
+      new Set(
+        setCategories
+          .filter((c) => isFalsePositiveName(c.name))
+          .map((c) => c.id),
+      ),
+    [setCategories],
+  );
+
   // Annotations on the pair's two images that belong to OTHER categories —
-  // rendered as read-only informational markers. OOV rows are excluded
-  // since they have no on-image position.
+  // rendered as read-only informational markers. OOV and False Positive rows
+  // are excluded.
   const foreignAnnotations = useMemo(() => {
     if (!pair) return [];
     return localAnnotations.filter(
       (a) =>
         a.categoryId !== categoryId &&
+        !fpCategoryIds.has(a.categoryId) &&
         !isOov(a) &&
         (a.imageId === pair.image1Id || a.imageId === pair.image2Id),
     );
-  }, [localAnnotations, pair, categoryId]);
+  }, [localAnnotations, pair, categoryId, fpCategoryIds]);
 
   const duplicateAnnotationIds = useMemo(
     () => findDuplicateSameImageChainAnnotationIds(localAnnotations),
@@ -511,12 +597,10 @@ export function IndividualIdPairHarness({
     (annotationId: string): string[] => {
       const ids = new Set<string>([annotationId]);
       const target = localAnnotations.find((a) => a.id === annotationId);
-      const chainKey = target?.objectId;
-      if (chainKey) {
-        for (const a of localAnnotations) {
-          if (a.objectId === chainKey || a.id === chainKey) {
-            ids.add(a.id);
-          }
+      const chainKey = target?.objectId ?? annotationId;
+      for (const a of localAnnotations) {
+        if (a.objectId === chainKey || a.id === chainKey) {
+          ids.add(a.id);
         }
       }
       return Array.from(ids);
@@ -612,8 +696,31 @@ export function IndividualIdPairHarness({
         const a = localAnnotations.find((x) => x.id === aid);
         if (a) beforeMap.set(aid, a);
       }
-      const apply = (a: AnnotationType): AnnotationType =>
-        ids.has(a.id) ? { ...a, categoryId: newCategoryId } : a;
+      const track = canTrackCorrections();
+      const nowIso = new Date().toISOString();
+      const auditById = new Map<
+        string,
+        ReturnType<typeof buildCorrectionFields>
+      >();
+      if (track) {
+        for (const [aid, a] of beforeMap) {
+          auditById.set(
+            aid,
+            buildCorrectionFields({
+              currentCategoryId: a.categoryId,
+              nextCategoryId: newCategoryId,
+              existingOriginalCategoryId: (a as any).originalCategoryId,
+              correctedBy: user.userId,
+              now: nowIso,
+            }),
+          );
+        }
+      }
+      const apply = (a: AnnotationType): AnnotationType => {
+        if (!ids.has(a.id)) return a;
+        const audit = auditById.get(a.id);
+        return { ...a, categoryId: newCategoryId, ...(audit ?? {}) };
+      };
       setLocalAnnotations((prev) => prev.map(apply));
       patchPairCache((old) => ({
         ...old,
@@ -621,14 +728,24 @@ export function IndividualIdPairHarness({
       }));
       setLabelChange(null);
       try {
-        await Promise.all(
+        const responses: any[] = await Promise.all(
           Array.from(ids).map((aid) =>
             client.models.Annotation.update({
               id: aid,
               categoryId: newCategoryId,
+              ...(auditById.get(aid) ?? {}),
             } as any),
           ),
         );
+        const failed = responses.filter((r) => !r?.data || r.errors?.length);
+        if (failed.length > 0) {
+          throw new Error(
+            failed
+              .flatMap((r) => r?.errors ?? [{ message: 'no row returned' }])
+              .map((e: { message?: string }) => e.message ?? 'GraphQL error')
+              .join('; '),
+          );
+        }
       } catch (err) {
         console.error('Failed to update annotation labels', err);
         const rollback = (a: AnnotationType): AnnotationType =>
@@ -640,7 +757,7 @@ export function IndividualIdPairHarness({
         }));
       }
     },
-    [labelChange, localAnnotations, client, patchPairCache],
+    [labelChange, localAnnotations, client, patchPairCache, user.userId],
   );
 
   const commitActorLink = useCallback(

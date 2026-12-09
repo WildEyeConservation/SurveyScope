@@ -85,11 +85,14 @@ export const annotationsByImageIdAndSetId = /* GraphQL */ `query AnnotationsByIm
   ) {
     items {
       categoryId
+      originalCategoryId
+      correctedBy
       createdAt
       id
       imageId
       objectId
       obscured
+      oov
       reviewCatId
       owner
       infoTaggedBy

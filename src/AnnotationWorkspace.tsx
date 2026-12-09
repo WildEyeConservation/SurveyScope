@@ -10,6 +10,7 @@ import {
   useState,
 } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
+import { EXPLORE_SOURCE } from '../shared/annotationCorrection';
 import {
   GlobalContext,
   ImageContext,
@@ -75,6 +76,8 @@ interface AnnotationSessionProps {
   focus?: ViewerFocus;
   bearing?: number;
   onBearingChange?: (bearing: number) => void;
+  trackCorrections?: boolean;
+  showFalsePositives?: boolean;
 }
 
 /*
@@ -115,6 +118,8 @@ function AnnotationSession(props: AnnotationSessionProps) {
     focus,
     bearing,
     onBearingChange,
+    trackCorrections,
+    showFalsePositives,
   } = props;
   const labelNames = useMemo(() => categories.map((c) => c.name), [categories]);
   const { onNext, waiting, waitingMessage } = useTaskCompletion({
@@ -162,6 +167,8 @@ function AnnotationSession(props: AnnotationSessionProps) {
         focus={focus}
         bearing={bearing}
         onBearingChange={onBearingChange}
+        trackCorrections={trackCorrections}
+        showFalsePositives={showFalsePositives}
       />
       {waiting && <WaitingOverlay message={waitingMessage} />}
     </div>
@@ -195,6 +202,8 @@ export default function AnnotationWorkspace(props: AnnotationWorkspaceProps) {
     focus,
     bearing,
     onBearingChange,
+    trackCorrections,
+    showFalsePositives,
   } = props;
 
   const { annotationSetId } = location;
@@ -441,9 +450,10 @@ export default function AnnotationWorkspace(props: AnnotationWorkspaceProps) {
 
   // Source tag written onto both annotations and observations.
   const source = useMemo(() => {
+    if (trackCorrections && !taskTag) return EXPLORE_SOURCE;
     const baseSource = taskTag ? `manual-${taskTag}` : 'manual';
     return isFalseNegativesJob ? `${baseSource}-false-negative` : baseSource;
-  }, [taskTag, isFalseNegativesJob]);
+  }, [trackCorrections, taskTag, isFalseNegativesJob]);
 
   // Tags are keyed off the real set: during a test the annotations live in an
   // ephemeral set, so there is nothing to look up there.
@@ -550,6 +560,8 @@ export default function AnnotationWorkspace(props: AnnotationWorkspaceProps) {
       focus={focus}
       bearing={bearing}
       onBearingChange={onBearingChange}
+      trackCorrections={trackCorrections}
+      showFalsePositives={showFalsePositives}
     />
   );
 

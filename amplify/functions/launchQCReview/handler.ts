@@ -20,6 +20,7 @@ import { enqueuePretile } from '../shared/enqueuePretile';
 import { createShadowWorkflowRun, workflowLaunchUserId } from '../workflowStats/runWriter';
 import { findQueue, findVisibleQueue } from '../shared/findVisibleQueue';
 import { assertCanLaunchHidden } from '../shared/adminOnlyLaunch';
+import { isEligibleForQCSample } from '../../../shared/annotationCorrection';
 
 // Inline minimal mutations – return key fields + `group` to avoid nested-resolver
 // auth failures while still enabling subscription delivery via groupDefinedIn('group').
@@ -47,7 +48,7 @@ const getProjectOrganizationId = /* GraphQL */ `
   }
 `;
 
-// Custom query to fetch annotations by categoryId GSI with reviewCatId for filtering.
+// Custom query to fetch annotations by categoryId GSI with reviewCatId/correctedBy for filtering.
 const annotationsByCategoryIdQuery = /* GraphQL */ `
   query AnnotationsByCategoryId(
     $categoryId: ID!
@@ -65,11 +66,15 @@ const annotationsByCategoryIdQuery = /* GraphQL */ `
         id
         imageId
         categoryId
+        originalCategoryId
         setId
         x
         y
         owner
+        source
+        oov
         reviewCatId
+        correctedBy
       }
       nextToken
     }
@@ -149,11 +154,15 @@ type AnnotationItem = {
   id: string;
   imageId: string;
   categoryId: string;
+  originalCategoryId: string | null;
   setId: string;
   x: number;
   y: number;
   owner: string | null;
+  source: string | null;
+  oov: boolean | null;
   reviewCatId: string | null;
+  correctedBy: string | null;
 };
 
 type QCManifest = {
@@ -287,9 +296,9 @@ async function handleLaunch(payload: LaunchQCReviewPayload, organizationId: stri
     });
   }
 
-  // 3. Exclude already-reviewed annotations (reviewCatId is set).
-  candidates = candidates.filter((a) => !a.reviewCatId);
-  console.log('Excluded already-reviewed', { remaining: candidates.length });
+  // 3. Exclude already-reviewed, manually corrected, chain-propagated, OOV, and linker-created annotations.
+  candidates = candidates.filter((a) => isEligibleForQCSample(a));
+  console.log('Excluded ineligible annotations', { remaining: candidates.length });
 
   if (candidates.length === 0) {
     await setStatus(projectId, 'active');

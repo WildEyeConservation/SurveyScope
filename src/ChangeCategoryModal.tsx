@@ -17,6 +17,7 @@ import React, {
   useState,
   type ReactNode,
 } from 'react';
+import { isFalsePositiveName } from './falsePositiveCategory';
 import type { CategoryType } from './schemaTypes';
 
 interface ChangeCategoryModalProps {
@@ -56,10 +57,11 @@ export default function ChangeCategoryModal({
     }
   }, [show]);
 
-  // Filter categories based on search and exclude current
+  // Filter categories based on search, exclude current and False Positive.
   const filteredCategories = useMemo(() => {
     return categories
       .filter((cat) => cat.id !== currentCategoryId)
+      .filter((cat) => !isFalsePositiveName(cat.name))
       .filter((cat) =>
         cat.name.toLowerCase().includes(searchTerm.toLowerCase()),
       )

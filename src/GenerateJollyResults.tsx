@@ -15,6 +15,7 @@ import { Spinner } from '@/components/ui/spinner';
 import { useContext, useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { GlobalContext } from './Context.tsx';
+import { isFalsePositiveName } from './falsePositiveCategory';
 import { readJollyStatus } from './storage/workflowFiles';
 import { fetchAllPaginatedResults } from './utils.tsx';
 
@@ -83,10 +84,12 @@ export default function GenerateJollyResults({
       );
       if (mounted) {
         setCategoryOptions(
-          categories.map((category) => ({
-            label: category.name,
-            value: category.id,
-          })),
+          categories
+            .filter((category) => !isFalsePositiveName(category.name))
+            .map((category) => ({
+              label: category.name,
+              value: category.id,
+            })),
         );
       }
     };

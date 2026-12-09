@@ -2,6 +2,8 @@ import { useQuery } from '@tanstack/react-query';
 import { useContext, useMemo, useState } from 'react';
 import type { DataClient } from '../../../amplify/shared/data-schema.generated';
 import { GlobalContext, ProjectContext } from '../../Context';
+import { canTrackCorrections } from '../../annotationCorrection';
+import { isFalsePositiveName } from '../../falsePositiveCategory';
 import { fetchInfoTagDataForSet, infoTagNamesFor } from '../../infoTags';
 import { loadRows } from '../../rowChunks';
 import type {
@@ -18,6 +20,7 @@ const TRANSECT_ANNOTATION_FIELDS = [
   'objectId',
   'x',
   'y',
+  'source',
   'obscured',
   'oov',
   'owner',
@@ -28,28 +31,54 @@ async function loadAnnotationsForImages(opts: {
   projectId: string;
   setId: string;
   imageIds: string[];
+  includeCategoryId?: string;
   onProgress?: (count: number) => void;
   signal?: AbortSignal;
 }): Promise<AnnotationType[]> {
-  const { client, projectId, setId, imageIds, onProgress, signal } = opts;
+  const {
+    client,
+    projectId,
+    setId,
+    imageIds,
+    includeCategoryId,
+    onProgress,
+    signal,
+  } = opts;
   if (imageIds.length === 0) return [];
-  const [rows, infoTagData] = await Promise.all([
-    loadRows(
-      client,
-      'annotationsByImageIdAndSetId',
-      setId,
-      TRANSECT_ANNOTATION_FIELDS,
-      {
-        partitionKeys: imageIds,
-        onProgress,
-        signal,
-      },
-    ),
+  const fields = [
+    ...TRANSECT_ANNOTATION_FIELDS,
+    ...(canTrackCorrections() ? (['originalCategoryId'] as const) : []),
+  ];
+  const [rows, infoTagData, categoriesResp] = await Promise.all([
+    loadRows(client, 'annotationsByImageIdAndSetId', setId, fields, {
+      partitionKeys: imageIds,
+      onProgress,
+      signal,
+    }),
     fetchInfoTagDataForSet(client, setId),
+    client.models.Category.categoriesByAnnotationSetId(
+      { annotationSetId: setId },
+      { selectionSet: ['id', 'name'], limit: 1000 },
+    ),
   ]);
+  const fpCategoryIds = new Set(
+    (
+      (categoriesResp.data ?? []) as Array<{
+        id?: string | null;
+        name?: string | null;
+      }>
+    )
+      .filter((c) => isFalsePositiveName(c?.name))
+      .map((c) => c?.id)
+      .filter((id): id is string => !!id),
+  );
   const hasTags = infoTagData.nameById.size > 0;
   return rows.flatMap((row) =>
-    row.imageId && row.categoryId && row.x !== null && row.y !== null
+    row.imageId &&
+    row.categoryId &&
+    row.x !== null &&
+    row.y !== null &&
+    (!fpCategoryIds.has(row.categoryId) || row.categoryId === includeCategoryId)
       ? [
           {
             ...row,
@@ -249,6 +278,7 @@ export function useTransectData(input: UseTransectDataInput) {
         projectId: project!.id,
         setId,
         imageIds: Array.from(imageIds),
+        includeCategoryId: categoryId,
         onProgress: (n) => setProgress((p) => ({ ...p, annotations: n })),
         signal,
       });
@@ -450,8 +480,8 @@ async function fetchChainData(opts: {
     }
   }
 
-  // 7. Annotations — per-image, scoped to the set. Covers every category
-  //    so foreign-category informational markers still render.
+  // 7. Annotations — per-image, scoped to the set. Covers every non-FP
+  //    category so foreign-category informational markers still render.
   setProgress((p) => ({ ...p, phase: 'annotations' }));
   const annotations = await loadAnnotationsForImages({
     client,

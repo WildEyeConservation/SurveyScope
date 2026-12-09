@@ -34,6 +34,9 @@ const ANNOTATION_FIELDS = {
   owner: 'dict',
   reviewedBy: 'dict',
   reviewCatId: 'dict',
+  originalCategoryId: 'dict',
+  correctedBy: 'dict',
+  correctedAt: 'str',
   infoTaggedBy: 'dict',
   createdAt: 'str',
 } as const satisfies Record<string, ColumnKind>;

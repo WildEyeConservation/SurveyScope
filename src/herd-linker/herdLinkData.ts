@@ -14,6 +14,7 @@ import type {
 } from '../../shared/herdLinking';
 import { outsideBoundaryFields } from '../annotationBoundary';
 import { crossTransectFields } from '../crossTransect';
+import { isFalsePositiveName } from '../falsePositiveCategory';
 import { loadProjectImages } from '../projectImages';
 import { loadRows } from '../rowChunks';
 import { fetchAllPaginatedResults } from '../utils';
@@ -207,10 +208,19 @@ export async function loadHerdLinkInputs(
       .map((image) => image.id),
   );
 
+  const fpCategoryIds = new Set(
+    categories.filter((c) => isFalsePositiveName(c.name)).map((c) => c.id),
+  );
   return {
-    categories: categories.map((c) => ({ id: c.id, name: c.name })),
+    categories: categories
+      .filter((c) => !fpCategoryIds.has(c.id))
+      .map((c) => ({ id: c.id, name: c.name })),
     annotations: annotations.flatMap((a) =>
-      a.categoryId && a.imageId && a.x !== null && a.y !== null
+      a.categoryId &&
+      !fpCategoryIds.has(a.categoryId) &&
+      a.imageId &&
+      a.x !== null &&
+      a.y !== null
         ? [
             {
               id: a.id,

@@ -93,3 +93,55 @@ test('read-only annotations render first and are always read-only', () => {
   );
   assert.equal(collection.features[0].properties.icon, 'identicon-context');
 });
+
+test('popup displays current label, original label, manual editor, and QC review', () => {
+  const names: Record<string, string> = {
+    impala: 'Impala',
+    kudu: 'Kudu',
+    eland: 'Eland',
+  };
+  const users = [
+    { id: 'u1', name: 'Alice' },
+    { id: 'u2', name: 'Bob' },
+  ];
+
+  // Approved in QC review (unchanged)
+  const approved = buildAnnotationPopupLines(
+    annotation({
+      categoryId: 'impala',
+      reviewCatId: 'impala',
+      reviewedBy: 'u1',
+      owner: 'u2',
+    } as Partial<ExtendedAnnotationType>),
+    (id) => names[id] ?? 'Unknown',
+    users,
+  );
+  assert.deepEqual(approved.slice(0, 2), [
+    'Label: Impala',
+    'Review: Approved (Alice)',
+  ]);
+  assert.ok(!approved.some((line) => line.startsWith('Original label:')));
+  assert.ok(
+    !approved.some((line) => line.startsWith('Last manually edited by:')),
+  );
+
+  // Relabelled in review (Impala -> Kudu), then manually edited in Explore (Kudu -> Eland)
+  const combined = buildAnnotationPopupLines(
+    annotation({
+      categoryId: 'eland',
+      originalCategoryId: 'impala',
+      correctedBy: 'u2',
+      reviewCatId: 'kudu',
+      reviewedBy: 'u1',
+      owner: 'u1',
+    } as Partial<ExtendedAnnotationType>),
+    (id) => names[id] ?? 'Unknown',
+    users,
+  );
+  assert.deepEqual(combined.slice(0, 4), [
+    'Label: Eland',
+    'Original label: Impala',
+    'Last manually edited by: Bob',
+    'Review: Kudu (Alice)',
+  ]);
+});

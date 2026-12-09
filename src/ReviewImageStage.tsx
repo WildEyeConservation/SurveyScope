@@ -47,6 +47,7 @@ export default function ReviewImageStage({
   rightInset,
   wrapSlot,
   shareHref,
+  showFalsePositives = false,
 }: {
   ids: string[];
   currentId: string;
@@ -63,6 +64,7 @@ export default function ReviewImageStage({
   focusFor?: (id: string) => ViewerFocus | undefined;
   rightInset?: number;
   wrapSlot?: (id: string, viewer: ReactNode) => ReactNode;
+  showFalsePositives?: boolean;
 }) {
   const { client } = useContext(GlobalContext)!;
   const index = ids.indexOf(currentId);
@@ -142,6 +144,7 @@ export default function ReviewImageStage({
                 neighbourOverlaps={neighbourOverlaps}
                 focus={focusFor?.(id)}
                 rightInset={rightInset}
+                showFalsePositives={showFalsePositives}
               />,
             )}
           </div>

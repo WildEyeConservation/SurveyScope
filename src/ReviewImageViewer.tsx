@@ -33,6 +33,7 @@ export default function ReviewImageViewer({
   focus,
   rightInset = 0,
   shareHref,
+  showFalsePositives = false,
 }: {
   image: ViewerImage;
   annotationSetId: string;
@@ -49,6 +50,7 @@ export default function ReviewImageViewer({
   focus?: ViewerFocus;
   rightInset?: number;
   shareHref?: string;
+  showFalsePositives?: boolean;
 }) {
   const [copied, setCopied] = useState(false);
   useEffect(() => {
@@ -92,6 +94,8 @@ export default function ReviewImageViewer({
           otherViews={otherViews}
           neighbourOverlaps={neighbourOverlaps}
           focus={focus}
+          trackCorrections
+          showFalsePositives={showFalsePositives}
           location={{
             image: {
               id: image.id,

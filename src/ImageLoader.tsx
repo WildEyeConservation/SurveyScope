@@ -42,6 +42,7 @@ export function ImageLoader() {
       {image && (
         <AnnotationWorkspace
           visible={true}
+          trackCorrections
           location={{
             image,
             annotationSetId: annotationSetId!,

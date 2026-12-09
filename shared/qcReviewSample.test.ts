@@ -86,3 +86,40 @@ test('the annotator filter excludes annotations made by reviewers', () => {
   assert.equal(plan.shortfall, 0);
   assert.equal(plan.candidates.length, 90);
 });
+
+test('excludes manually corrected annotations from top-up candidates', () => {
+  const original = pool(100);
+  for (const a of original.slice(0, 20)) {
+    (a as { correctedBy?: string | null }).correctedBy = 'reviewer';
+  }
+  const found = pool(20, { owner: 'u1', source: QC_REVIEW_SOURCE, createdAt: AFTER }).map(
+    (a, i) => ({ ...a, id: `n${i}` }),
+  );
+  const plan = planQCTopUp({
+    annotations: [...original, ...found],
+    poolSize: 100,
+    samplePercent: 10,
+    launchedIds: new Set(original.slice(20, 30).map((a) => a.id)),
+    launchedAt: LAUNCH,
+  });
+  assert.equal(plan.candidates.length, 90);
+  assert.ok(plan.candidates.every((a) => !(a as { correctedBy?: string | null }).correctedBy));
+});
+
+test('excludes OOV and individual-id annotations from top-up candidates', () => {
+  const original = pool(50);
+  const oovRows = pool(5, { oov: true }).map((a, i) => ({ ...a, id: `oov${i}` }));
+  const linkerRows = pool(5, { source: 'individual-id' }).map((a, i) => ({
+    ...a,
+    id: `link${i}`,
+  }));
+  const plan = planQCTopUp({
+    annotations: [...original, ...oovRows, ...linkerRows],
+    poolSize: 50,
+    samplePercent: 10,
+    launchedIds: new Set(original.slice(0, 5).map((a) => a.id)),
+    launchedAt: LAUNCH,
+  });
+  assert.equal(plan.candidates.length, 45);
+  assert.ok(plan.candidates.every((a) => !a.id.startsWith('oov') && !a.id.startsWith('link')));
+});

@@ -9,11 +9,17 @@ import {
 } from 'react';
 
 import { Spinner } from '@/components/ui/spinner';
+import { useQueryClient } from '@tanstack/react-query';
 import 'maplibre-gl/dist/maplibre-gl.css';
 
 import { isHotkeyPressed } from 'react-hotkeys-hook';
+import {
+  buildCorrectionFields,
+  shouldMoveToFalsePositiveOnDelete,
+} from '../../shared/annotationCorrection';
 import { isOnEffort } from '../../shared/boundaryStatus';
 import { canMarkOutsideBoundary, isMarkedOutside } from '../annotationBoundary';
+import { canTrackCorrections } from '../annotationCorrection';
 import type {
   AnnotationImage,
   AnnotationLocation,
@@ -23,7 +29,22 @@ import type {
   ViewerFocus,
 } from '../annotationTypes';
 import ChangeCategoryModal from '../ChangeCategoryModal';
-import { ImageContext, ManagementContext, ProjectContext } from '../Context';
+import {
+  GlobalContext,
+  ImageContext,
+  ManagementContext,
+  ProjectContext,
+  UserContext,
+} from '../Context';
+import {
+  fetchChainMembers,
+  patchExploreCachesAfterChainEdit,
+  planChainCategoryUpdate,
+  planChainDelete,
+  toAuditPatch,
+  type ChainMemberRow,
+} from '../exploreChainEdits';
+import { isFalsePositiveName } from '../falsePositiveCategory';
 import { NavButtons } from '../NavButtons';
 import type { CategoryType, ExtendedAnnotationType } from '../schemaTypes';
 import {
@@ -35,6 +56,7 @@ import {
   reportViewerZoom,
   scaleFromZoom,
 } from '../species-notebook/viewerZoom';
+import { useEnsureFalsePositiveCategory } from '../useEnsureFalsePositiveCategory';
 import useImageMenuItems from '../useImageMenuItems';
 import { isWithinLocationBounds, resolveCategoryIdForSet } from '../utils';
 import {
@@ -168,6 +190,8 @@ export interface MapLibreAnnotatorProps {
   focus?: ViewerFocus;
   bearing?: number;
   onBearingChange?: (bearing: number) => void;
+  trackCorrections?: boolean;
+  showFalsePositives?: boolean;
 }
 
 export default function MapLibreAnnotator(props: MapLibreAnnotatorProps) {
@@ -197,6 +221,8 @@ export default function MapLibreAnnotator(props: MapLibreAnnotatorProps) {
     focus,
     bearing,
     onBearingChange,
+    trackCorrections = false,
+    showFalsePositives = false,
   } = props;
   const visibleRef = useRef(visible);
   visibleRef.current = visible;
@@ -208,6 +234,9 @@ export default function MapLibreAnnotator(props: MapLibreAnnotatorProps) {
   const onBearingChangeRef = useRef(onBearingChange);
   onBearingChangeRef.current = onBearingChange;
 
+  const { client } = useContext(GlobalContext)!;
+  const { user } = useContext(UserContext)!;
+  const queryClient = useQueryClient();
   const {
     annotationsHook,
     setVisibleTimestamp,
@@ -221,6 +250,29 @@ export default function MapLibreAnnotator(props: MapLibreAnnotatorProps) {
     setCurrentCategory,
     categoriesHook: { data: projectCategories },
   } = useContext(ProjectContext)!;
+  const allKnownCategories = useMemo(
+    () => [...(categories ?? []), ...(projectCategories ?? [])],
+    [categories, projectCategories],
+  );
+  const fpCategoryIdsRef = useRef<Set<string>>(new Set());
+  const { createdFpCategoryId, resolveFalsePositiveCategoryId } =
+    useEnsureFalsePositiveCategory({
+      client,
+      projectId: project.id,
+      annotationSetId: setId,
+      group: project.organizationId,
+      categories: allKnownCategories,
+      onCreated: (id) => fpCategoryIdsRef.current.add(id),
+    });
+  const fpCategoryIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const c of allKnownCategories) {
+      if (isFalsePositiveName(c.name)) ids.add(c.id);
+    }
+    if (createdFpCategoryId) ids.add(createdFpCategoryId);
+    return ids;
+  }, [allKnownCategories, createdFpCategoryId]);
+  fpCategoryIdsRef.current = fpCategoryIds;
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<maplibregl.Map | null>(null);
@@ -302,10 +354,290 @@ export default function MapLibreAnnotator(props: MapLibreAnnotatorProps) {
         .filter((annotation) => annotation.setId === setId)
         .filter(
           (annotation) => !(hideFnAnnotations && isFalseNegative(annotation)),
+        )
+        .filter(
+          (annotation) =>
+            showFalsePositives || !fpCategoryIds.has(annotation.categoryId),
         ),
-    [annotationsHook.data, setId, hideFnAnnotations],
+    [
+      annotationsHook.data,
+      setId,
+      hideFnAnnotations,
+      showFalsePositives,
+      fpCategoryIds,
+    ],
   );
   annotationsRef.current = annotations;
+
+  const categoryName = useCallback(
+    (categoryId: string) =>
+      categories?.find((c) => c.id === categoryId)?.name ??
+      projectCategories?.find((c) => c.id === categoryId)?.name ??
+      (fpCategoryIdsRef.current.has(categoryId) ? 'False Positive' : 'Unknown'),
+    [categories, projectCategories],
+  );
+
+  const handleChangeCategory = useCallback(
+    (annotation: ExtendedAnnotationType, categoryId: string) => {
+      if (categoryId === annotation.categoryId) return;
+      const trackAudit = trackCorrections && canTrackCorrections();
+      const now = new Date().toISOString();
+      const audit = trackAudit
+        ? buildCorrectionFields({
+            currentCategoryId: annotation.categoryId,
+            nextCategoryId: categoryId,
+            existingOriginalCategoryId: (
+              annotation as { originalCategoryId?: string | null }
+            ).originalCategoryId,
+            correctedBy: user.userId,
+            now,
+          })
+        : null;
+      annotationsHook.update({
+        id: annotation.id,
+        categoryId,
+        ...(audit ?? {}),
+      } as ExtendedAnnotationType);
+
+      if (isTest) return;
+
+      // Propagate the label change across every sighting linked to this chain.
+      void (async () => {
+        try {
+          const anchor: ChainMemberRow = {
+            id: annotation.id,
+            imageId: annotation.imageId,
+            setId: annotation.setId,
+            categoryId: annotation.categoryId,
+            objectId: annotation.objectId,
+            oov: (annotation as { oov?: boolean | null }).oov,
+            source: annotation.source,
+            originalCategoryId: (
+              annotation as { originalCategoryId?: string | null }
+            ).originalCategoryId,
+          };
+          const members = await fetchChainMembers(client, anchor, setId);
+          // In normal annotating queues (trackCorrections=false), avoid
+          // silently relabelling another annotator's sibling sighting.
+          const others = members.filter(
+            (m) =>
+              m.id !== annotation.id &&
+              (trackCorrections || !m.owner || m.owner === annotation.owner),
+          );
+          if (others.length === 0) return;
+
+          const updates = planChainCategoryUpdate(others, categoryId, {
+            correctedBy: user.userId,
+            trackAudit,
+            now,
+          });
+          if (updates.length === 0) return;
+
+          const remoteUpdates = updates.filter((u) => {
+            if (u.imageId === image.id) {
+              annotationsHook.update({
+                id: u.id,
+                categoryId: u.categoryId,
+                ...toAuditPatch(u),
+              } as ExtendedAnnotationType);
+              return false;
+            }
+            return true;
+          });
+
+          const updateResults = await Promise.all(
+            remoteUpdates.map((u) =>
+              client.models.Annotation.update({
+                id: u.id,
+                categoryId: u.categoryId,
+                ...toAuditPatch(u),
+              }),
+            ),
+          );
+          const succeededUpdates = remoteUpdates.filter((u, idx) => {
+            const res = updateResults[idx];
+            if (!res?.data || res.errors?.length) {
+              console.error('Failed to update chain sibling', {
+                id: u.id,
+                errors: res?.errors,
+              });
+              return false;
+            }
+            return true;
+          });
+
+          patchExploreCachesAfterChainEdit(queryClient, {
+            setId,
+            currentImageId: image.id,
+            updates: succeededUpdates,
+            deletes: [],
+            categoryName,
+          });
+        } catch (err) {
+          console.error('Failed to propagate label change across chain', err);
+        }
+      })();
+    },
+    [
+      annotationsHook,
+      trackCorrections,
+      isTest,
+      user.userId,
+      client,
+      setId,
+      image.id,
+      queryClient,
+      categoryName,
+    ],
+  );
+
+  const handleDeleteAnnotation = useCallback(
+    async (annotation: ExtendedAnnotationType) => {
+      // Keep legacy hard-delete in normal queues and during pre-backend schema
+      // skew (so deleting before backend deploy never loses originalCategoryId).
+      if (!trackCorrections || !canTrackCorrections()) {
+        annotationsHook.delete(annotation);
+        return;
+      }
+
+      const isFp = (cid?: string | null) =>
+        Boolean(cid && fpCategoryIdsRef.current.has(cid));
+      const targetIsFalsePositive = isFp(annotation.categoryId);
+
+      try {
+        const anchor: ChainMemberRow = {
+          id: annotation.id,
+          imageId: annotation.imageId,
+          setId: annotation.setId,
+          categoryId: annotation.categoryId,
+          objectId: annotation.objectId,
+          oov: (annotation as { oov?: boolean | null }).oov,
+          source: annotation.source,
+          originalCategoryId: (
+            annotation as { originalCategoryId?: string | null }
+          ).originalCategoryId,
+        };
+        let members: ChainMemberRow[];
+        try {
+          members = await fetchChainMembers(client, anchor, setId);
+        } catch (err) {
+          console.error('Failed to fetch chain members for deletion', err);
+          members = [anchor];
+        }
+
+        const needsFpCategory =
+          !targetIsFalsePositive &&
+          members.some((m) => shouldMoveToFalsePositiveOnDelete(m, isFp));
+        const fpCategoryId = needsFpCategory
+          ? await resolveFalsePositiveCategoryId()
+          : null;
+
+        const { updates, deletes } = planChainDelete(members, {
+          targetIsFalsePositive,
+          fpCategoryId,
+          isFalsePositiveCategoryId: isFp,
+          correctedBy: user.userId,
+          trackAudit: true,
+        });
+
+        const remoteUpdates = updates.filter((u) => {
+          if (u.imageId === image.id) {
+            annotationsHook.update({
+              id: u.id,
+              categoryId: u.categoryId,
+              ...toAuditPatch(u),
+            } as ExtendedAnnotationType);
+            return false;
+          }
+          return true;
+        });
+
+        const remoteDeletes = deletes.filter((d) => {
+          if (d.imageId === image.id) {
+            const localRow =
+              (
+                annotationsHook.data as ExtendedAnnotationType[] | undefined
+              )?.find((a) => a.id === d.id) ??
+              (d.id === annotation.id
+                ? annotation
+                : ({
+                    id: d.id,
+                    categoryId: annotation.categoryId,
+                  } as ExtendedAnnotationType));
+            annotationsHook.delete(localRow);
+            return false;
+          }
+          return true;
+        });
+
+        const [updateResults, deleteResults] = await Promise.all([
+          Promise.all(
+            remoteUpdates.map((u) =>
+              client.models.Annotation.update({
+                id: u.id,
+                categoryId: u.categoryId,
+                ...toAuditPatch(u),
+              }),
+            ),
+          ),
+          Promise.all(
+            remoteDeletes.map((d) =>
+              client.models.Annotation.delete({ id: d.id }),
+            ),
+          ),
+        ]);
+
+        const succeededUpdates = remoteUpdates.filter((u, idx) => {
+          const res = updateResults[idx];
+          if (!res?.data || res.errors?.length) {
+            console.error('Failed to soft-delete chain sibling', {
+              id: u.id,
+              errors: res?.errors,
+            });
+            return false;
+          }
+          return true;
+        });
+        const succeededDeletes = remoteDeletes.filter((d, idx) => {
+          const res = deleteResults[idx];
+          if (!res?.data || res.errors?.length) {
+            console.error('Failed to delete chain sibling', {
+              id: d.id,
+              errors: res?.errors,
+            });
+            return false;
+          }
+          return true;
+        });
+
+        const localUpdates = updates.filter((u) => u.imageId === image.id);
+        patchExploreCachesAfterChainEdit(queryClient, {
+          setId,
+          currentImageId: image.id,
+          // Include current-image updates so `densitymap` gets the resolved
+          // 'False Positive' name immediately even on first-ever FP creation.
+          updates: [...localUpdates, ...succeededUpdates],
+          deletes: succeededDeletes,
+          categoryName,
+        });
+      } catch (err) {
+        console.error('Failed to delete annotation across chain', err);
+      }
+    },
+    [
+      trackCorrections,
+      annotationsHook,
+      client,
+      setId,
+      resolveFalsePositiveCategoryId,
+      user.userId,
+      image.id,
+      queryClient,
+      categoryName,
+    ],
+  );
+  const handleDeleteAnnotationRef = useRef(handleDeleteAnnotation);
+  handleDeleteAnnotationRef.current = handleDeleteAnnotation;
 
   const shownReadonlyAnnotations = useMemo(
     () => readonlyAnnotations ?? [],
@@ -340,11 +672,6 @@ export default function MapLibreAnnotator(props: MapLibreAnnotatorProps) {
   const categoryColor = useCallback(
     (categoryId: string) =>
       categories?.find((c) => c.id === categoryId)?.color ?? 'red',
-    [categories],
-  );
-  const categoryName = useCallback(
-    (categoryId: string) =>
-      categories?.find((c) => c.id === categoryId)?.name ?? 'Unknown',
     [categories],
   );
 
@@ -747,7 +1074,10 @@ export default function MapLibreAnnotator(props: MapLibreAnnotatorProps) {
           annotation,
           readonly: properties.readonly || !annotationById(properties.id),
           canMarkOutside: canMarkOutsideBoundary() && !outsideRef.current,
-          onDelete: annotationsHook.delete,
+          isFalsePositive: fpCategoryIdsRef.current.has(annotation.categoryId),
+          onDelete: (target) => {
+            void handleDeleteAnnotationRef.current(target);
+          },
           onUpdate: annotationsHook.update,
           onChangeCategory: setCategoryModalAnnotation,
         });
@@ -908,14 +1238,17 @@ export default function MapLibreAnnotator(props: MapLibreAnnotatorProps) {
       ) {
         return;
       }
-      annotationsHook.delete(annotation);
+      void handleDeleteAnnotationRef.current(annotation);
     },
     { enabled: visible && !palette },
-    [annotationsHook],
+    [],
   );
 
   const hotkeyCategories = useMemo(
-    () => (categories ?? []).filter((c) => c.shortcutKey),
+    () =>
+      (categories ?? []).filter(
+        (c) => c.shortcutKey && !isFalsePositiveName(c.name),
+      ),
     [categories],
   );
   const categoryByHotkey = useMemo(() => {
@@ -1036,12 +1369,17 @@ export default function MapLibreAnnotator(props: MapLibreAnnotatorProps) {
           onClose={() => setCategoryModalAnnotation(null)}
           categories={categories}
           currentCategoryId={categoryModalAnnotation?.categoryId}
+          warning={
+            trackCorrections &&
+            categoryModalAnnotation &&
+            otherViews?.describe(otherViewsTarget(categoryModalAnnotation))
+              ?.linked
+              ? 'This animal is linked across multiple images. Changing its label will update every sighting in the chain.'
+              : undefined
+          }
           onSelectCategory={(categoryId: string) => {
             if (categoryModalAnnotation) {
-              annotationsHook.update({
-                id: categoryModalAnnotation.id,
-                categoryId,
-              });
+              handleChangeCategory(categoryModalAnnotation, categoryId);
             }
           }}
         />

@@ -5,6 +5,7 @@ import { useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { DataClient } from '../../amplify/shared/data-schema.generated';
 import { Schema } from '../amplify/client-schema';
 import { GlobalContext, UserContext } from '../Context';
+import { isFalsePositiveName } from '../falsePositiveCategory';
 import {
   groupLaunchImages,
   launchSelection,
@@ -290,7 +291,11 @@ export default function IndividualId({
           imagesPromise,
         ]);
         if (!mounted) return;
-        setCategories(cats.map((c) => ({ id: c.id, name: c.name })));
+        setCategories(
+          cats
+            .filter((c) => !isFalsePositiveName(c.name))
+            .map((c) => ({ id: c.id, name: c.name })),
+        );
         setAllAnnotations(annotations);
         setProjectImages(images);
       } catch (err) {
