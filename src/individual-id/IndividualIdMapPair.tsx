@@ -30,6 +30,7 @@ import {
 import { useHotkeys } from 'react-hotkeys-hook';
 import { useNavigate } from 'react-router-dom';
 import { isMarkedOutside } from '../annotationBoundary';
+import { ChainLookupModal } from '../chain-viewer/components/ChainLookupModal';
 import { GlobalContext } from '../Context';
 import type { AnnotationType, CategoryType, ImageType } from '../schemaTypes';
 import { WaitingOverlay } from '../useAckOnTimeout';
@@ -121,8 +122,10 @@ interface Props {
    * to this URL. Omit to hide the button.
    */
   editHomographyHref?: string;
-  /** Base path for Chain Viewer links, without the `?chain=` query. */
-  chainViewerBaseHref?: string;
+  /** Enables the popup's "View Chain" modal. */
+  chainViewer?: { surveyId: string; annotationSetId: string };
+  /** Keeps the harness in sync with obscured toggles made in the chain modal. */
+  onChainObscuredChange?: (annotationId: string, obscured: boolean) => void;
   /**
    * Annotations from OTHER categories on these two images. Rendered as
    * read-only informational markers — never candidates, never accepted.
@@ -203,7 +206,8 @@ export function IndividualIdMapPair(props: Props) {
     onCollapsedChange,
     shareHref,
     editHomographyHref,
-    chainViewerBaseHref,
+    chainViewer,
+    onChainObscuredChange,
     foreignAnnotations = NO_FOREIGN,
     categoryColors = NO_COLORS,
     categoryNames = NO_NAMES,
@@ -306,6 +310,11 @@ export function IndividualIdMapPair(props: Props) {
   const sourceKeys = sourceQueries.map((query) => query.data ?? undefined);
 
   const color = category?.color || DEFAULT_COLOR;
+  const chainColors = useMemo(
+    () =>
+      category ? { ...categoryColors, [category.id]: color } : categoryColors,
+    [categoryColors, category, color],
+  );
 
   const [countA, countB] = useMemo(() => {
     const a = new Set<string>();
@@ -348,15 +357,14 @@ export function IndividualIdMapPair(props: Props) {
     return 'primary';
   }
 
-  const chainViewerHrefFor = useCallback(
-    (annotation: AnnotationType | null | undefined) => {
-      if (!annotation || !chainViewerBaseHref) return undefined;
-      const chainId = annotation.objectId ?? annotation.id;
-      const params = new URLSearchParams({ chain: chainId });
-      return `${chainViewerBaseHref}?${params.toString()}`;
-    },
-    [chainViewerBaseHref],
+  const chainIdFor = useCallback(
+    (annotation: AnnotationType | null | undefined) =>
+      annotation && chainViewer
+        ? (annotation.objectId ?? annotation.id)
+        : undefined,
+    [chainViewer],
   );
+  const [viewChainId, setViewChainId] = useState<string | null>(null);
 
   // Lookup for routing marker handlers — informational markers are keyed by
   // their annotation id rather than a candidate pairKey.
@@ -398,7 +406,7 @@ export function IndividualIdMapPair(props: Props) {
         conflictHighlight: c.realA
           ? conflictHighlightAnnotationIds.has(c.realA.id)
           : false,
-        chainViewerHref: chainViewerHrefFor(chainAnnotation),
+        chainId: chainIdFor(chainAnnotation),
         infoTags: (
           c.realA as (AnnotationType & { infoTags?: string[] }) | undefined
         )?.infoTags,
@@ -426,7 +434,7 @@ export function IndividualIdMapPair(props: Props) {
         canSplitChain: false,
         duplicateChainMember: duplicateAnnotationIds.has(a.id),
         conflictHighlight: conflictHighlightAnnotationIds.has(a.id),
-        chainViewerHref: chainViewerHrefFor(a),
+        chainId: chainIdFor(a),
       });
     }
     return out;
@@ -443,7 +451,7 @@ export function IndividualIdMapPair(props: Props) {
     canSplitChain,
     duplicateAnnotationIds,
     conflictHighlightAnnotationIds,
-    chainViewerHrefFor,
+    chainIdFor,
     ownerNameOf,
   ]);
 
@@ -478,7 +486,7 @@ export function IndividualIdMapPair(props: Props) {
         conflictHighlight: c.realB
           ? conflictHighlightAnnotationIds.has(c.realB.id)
           : false,
-        chainViewerHref: chainViewerHrefFor(chainAnnotation),
+        chainId: chainIdFor(chainAnnotation),
         infoTags: (
           c.realB as (AnnotationType & { infoTags?: string[] }) | undefined
         )?.infoTags,
@@ -506,7 +514,7 @@ export function IndividualIdMapPair(props: Props) {
         canSplitChain: false,
         duplicateChainMember: duplicateAnnotationIds.has(a.id),
         conflictHighlight: conflictHighlightAnnotationIds.has(a.id),
-        chainViewerHref: chainViewerHrefFor(a),
+        chainId: chainIdFor(a),
       });
     }
     return out;
@@ -523,7 +531,7 @@ export function IndividualIdMapPair(props: Props) {
     canSplitChain,
     duplicateAnnotationIds,
     conflictHighlightAnnotationIds,
-    chainViewerHrefFor,
+    chainIdFor,
     ownerNameOf,
   ]);
 
@@ -550,7 +558,9 @@ export function IndividualIdMapPair(props: Props) {
     }
   }, []);
   // Linking hotkeys wait for the imagery; pair navigation stays available.
-  const interactive = visible && imagesReady;
+  // The chain modal pauses both.
+  const chainModalOpen = viewChainId !== null;
+  const interactive = visible && imagesReady && !chainModalOpen;
   const handleSideReadyA = useCallback(
     () => markSideReady('A'),
     [markSideReady],
@@ -863,13 +873,13 @@ export function IndividualIdMapPair(props: Props) {
   useHotkeys(
     'Ctrl+ArrowRight',
     () => onRequestNextPair?.(),
-    { enabled: visible && !!onRequestNextPair },
+    { enabled: visible && !chainModalOpen && !!onRequestNextPair },
     [onRequestNextPair],
   );
   useHotkeys(
     'Ctrl+ArrowLeft',
     () => onRequestPrevPair?.(),
-    { enabled: visible && !!onRequestPrevPair },
+    { enabled: visible && !chainModalOpen && !!onRequestPrevPair },
     [onRequestPrevPair],
   );
   // Hide markers while Tab is held; show them again on release.
@@ -1150,6 +1160,7 @@ export function IndividualIdMapPair(props: Props) {
             onMarkerChangeLabel={handleChangeLabelA}
             onMarkerToggleObscured={handleToggleObscuredA}
             onMarkerMoveToOov={handleMoveToOovA}
+            onMarkerViewChain={setViewChainId}
             onMarkerCtrlClick={handleCtrlClickA}
             leniency={leniency}
             // Tab-to-peek also clears the leniency ring + homography overlay.
@@ -1181,6 +1192,7 @@ export function IndividualIdMapPair(props: Props) {
             onMarkerChangeLabel={handleChangeLabelB}
             onMarkerToggleObscured={handleToggleObscuredB}
             onMarkerMoveToOov={handleMoveToOovB}
+            onMarkerViewChain={setViewChainId}
             onMarkerCtrlClick={handleCtrlClickB}
             leniency={leniency}
             // Tab-to-peek also clears the leniency ring + homography overlay.
@@ -1251,6 +1263,16 @@ export function IndividualIdMapPair(props: Props) {
           onProposeHerd ? (lassoMode ? stopLasso : startLasso) : undefined
         }
       />
+      {chainViewer && (
+        <ChainLookupModal
+          chainId={viewChainId}
+          surveyId={chainViewer.surveyId}
+          annotationSetId={chainViewer.annotationSetId}
+          categoryColors={chainColors}
+          onHide={() => setViewChainId(null)}
+          onObscuredChange={onChainObscuredChange}
+        />
+      )}
     </div>
   );
 }

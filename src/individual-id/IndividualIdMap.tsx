@@ -87,11 +87,8 @@ export interface MapMarker {
   canSplitChain?: boolean;
   duplicateChainMember?: boolean;
   conflictHighlight?: boolean;
-  /**
-   * Deep link to the chain viewer for the real annotation represented by this
-   * marker, or for a shadow marker's real partner when available.
-   */
-  chainViewerHref?: string;
+  /** Chain of the marker's real annotation, or of a shadow's real partner. */
+  chainId?: string;
   infoTags?: string[];
 }
 
@@ -167,17 +164,18 @@ interface Props {
   onMarkerSplitChain?: (candidateKey: string) => void;
   /**
    * User clicked "View chain tiles" in the popup. Only wired in the herd view,
-   * where it opens the chain-tiles modal in place of the URL-based "View
+   * where it opens the chain-tiles modal in place of the full popup's "View
    * Chain" action. Requires `simplifiedActions` to surface the button.
    */
   onMarkerViewChainTiles?: (candidateKey: string) => void;
+  /** "View Chain" in the full popup; shown for markers that carry a chainId. */
+  onMarkerViewChain?: (chainId: string) => void;
   /** Comment button appears in the popup whenever this handler is supplied. */
   onMarkerComment?: (candidateKey: string) => void;
   /**
    * Strip the popup down to the herd-view action set: Change Label, the
    * obscured toggle and "View chain tiles". Hides Delete / Split chain / Move
-   * to OOV and the URL-based "View Chain". Defaults to the full ChainLinker
-   * popup.
+   * to OOV and "View Chain". Defaults to the full ChainLinker popup.
    */
   simplifiedActions?: boolean;
   /**
@@ -499,6 +497,7 @@ export function IndividualIdMap({
   onMarkerMoveToOov,
   onMarkerSplitChain,
   onMarkerViewChainTiles,
+  onMarkerViewChain,
   onMarkerComment,
   simplifiedActions,
   markersDraggable,
@@ -555,6 +554,7 @@ export function IndividualIdMap({
   const moveToOovRef = useRef(onMarkerMoveToOov);
   const splitChainRef = useRef(onMarkerSplitChain);
   const viewChainTilesRef = useRef(onMarkerViewChainTiles);
+  const viewChainRef = useRef(onMarkerViewChain);
   const commentRef = useRef(onMarkerComment);
   const simplifiedActionsRef = useRef(simplifiedActions);
   const markersDraggableRef = useRef(markersDraggable);
@@ -594,6 +594,9 @@ export function IndividualIdMap({
   useEffect(() => {
     viewChainTilesRef.current = onMarkerViewChainTiles;
   }, [onMarkerViewChainTiles]);
+  useEffect(() => {
+    viewChainRef.current = onMarkerViewChain;
+  }, [onMarkerViewChain]);
   useEffect(() => {
     simplifiedActionsRef.current = simplifiedActions;
   }, [simplifiedActions]);
@@ -722,7 +725,7 @@ export function IndividualIdMap({
         ? `<button data-action="split-chain" style="${btnStyle}background:#a16207;">Split chain from here</button>`
         : '';
     const viewChainHtml =
-      interactive && !simplified && data.chainViewerHref
+      interactive && !simplified && data.chainId && viewChainRef.current
         ? `<button data-action="view-chain" style="${btnStyle}background:#2f80ed;">View Chain</button>`
         : '';
     const viewChainTilesHtml =
@@ -812,14 +815,15 @@ export function IndividualIdMap({
         });
       }
     }
-    if (viewChainHtml && data.chainViewerHref) {
+    if (viewChainHtml && data.chainId) {
+      const chainId = data.chainId;
       const viewChainBtn = el.querySelector(
         'button[data-action="view-chain"]',
       ) as HTMLButtonElement | null;
       if (viewChainBtn) {
         viewChainBtn.addEventListener('click', (ev) => {
           ev.stopPropagation();
-          window.open(data.chainViewerHref, '_blank', 'noopener,noreferrer');
+          viewChainRef.current?.(chainId);
           hidePopup();
         });
       }

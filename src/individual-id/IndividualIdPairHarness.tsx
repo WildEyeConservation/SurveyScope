@@ -514,6 +514,25 @@ export function IndividualIdPairHarness({
     [localAnnotations, client, patchPairCache],
   );
 
+  const syncObscured = useCallback(
+    (annotationId: string, obscured: boolean) => {
+      const apply = (a: AnnotationType): AnnotationType =>
+        a.id === annotationId ? { ...a, obscured } : a;
+      setLocalAnnotations((prev) => prev.map(apply));
+      patchPairCache((old) => ({
+        ...old,
+        annotations: old.annotations.map(apply),
+      }));
+    },
+    [patchPairCache],
+  );
+
+  const surveyId = projectCtx?.project?.id;
+  const chainViewer = useMemo(
+    () => (surveyId ? { surveyId, annotationSetId } : undefined),
+    [surveyId, annotationSetId],
+  );
+
   const handleSetProposedObscured = useCallback(
     (candidateKey: string, side: 'A' | 'B', value: boolean) => {
       if (!currentPairKey) return;
@@ -1131,11 +1150,8 @@ export function IndividualIdPairHarness({
           onCollapsedChange={setToolbarCollapsed}
           shareHref={shareHref}
           editHomographyHref={editHomographyHref}
-          chainViewerBaseHref={
-            projectCtx?.project?.id
-              ? `/surveys/${projectCtx.project.id}/set/${annotationSetId}/chain-viewer`
-              : undefined
-          }
+          chainViewer={chainViewer}
+          onChainObscuredChange={syncObscured}
         />
       </div>
       <ChangeCategoryModal
