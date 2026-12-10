@@ -1568,6 +1568,34 @@ export function IndividualIdHarness({
     [localAnnotations, client, patchTransectCache],
   );
 
+  const syncObscured = useCallback(
+    (annotationId: string, obscured: boolean) => {
+      const apply = (a: AnnotationType): AnnotationType =>
+        a.id === annotationId ? { ...a, obscured } : a;
+      setLocalAnnotations((prev) => prev.map(apply));
+      patchTransectCache((old) => {
+        const annotations = old.annotations.map(apply);
+        return {
+          ...old,
+          annotations,
+          annotationsByImage: indexByImage(annotations),
+        };
+      });
+    },
+    [patchTransectCache],
+  );
+
+  const surveyId = projectCtx?.project?.id;
+  const chainSetId =
+    transect.data?.category?.annotationSetId ?? annotationSetId;
+  const chainViewer = useMemo(
+    () =>
+      surveyId && chainSetId
+        ? { surveyId, annotationSetId: chainSetId }
+        : undefined,
+    [surveyId, chainSetId],
+  );
+
   /**
    * User clicked "Mark as obscured" on a *proposed* (shadow) marker — there's
    * no DB row yet, so we only record the intent in working state. It rides
@@ -2207,14 +2235,6 @@ export function IndividualIdHarness({
     return `/surveys/${projectCtx.project.id}/homography-edit?${params.toString()}`;
   })();
 
-  const chainViewerBaseHref = (() => {
-    if (!projectCtx?.project?.id) return undefined;
-    const setId =
-      transect.data?.category?.annotationSetId ?? annotationSetId ?? '';
-    if (!setId) return undefined;
-    return `/surveys/${projectCtx.project.id}/set/${setId}/chain-viewer`;
-  })();
-
   return (
     <div className='flex h-full w-full flex-col py-4' style={{ minHeight: 0 }}>
       {reunionMode && (
@@ -2275,7 +2295,8 @@ export function IndividualIdHarness({
             onCollapsedChange={setToolbarCollapsed}
             shareHref={shareHref}
             editHomographyHref={editHomographyHref}
-            chainViewerBaseHref={chainViewerBaseHref}
+            chainViewer={chainViewer}
+            onChainObscuredChange={syncObscured}
           />
         )}
       </div>

@@ -5,7 +5,14 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
-import { Check, Copy, LayoutGrid, Share2, Square } from 'lucide-react';
+import {
+  Check,
+  Copy,
+  ExternalLink,
+  LayoutGrid,
+  Share2,
+  Square,
+} from 'lucide-react';
 import { useCallback, useMemo, useState } from 'react';
 import { nameFor } from '../../individual-id/utils/identity';
 import { ChainGrid } from '../ChainGrid';
@@ -31,6 +38,9 @@ interface Props {
   /** Preloaded meta; when provided, skips the live useChainTileMeta fetch. */
   metaByAnnotationId?: Map<string, AnnotationImageMeta>;
   metaLoading?: boolean;
+  /** Full chain viewer page for this chain; shows an "Open full view" link and is what Share copies. */
+  fullPageHref?: string;
+  chainLoading?: boolean;
 }
 
 /**
@@ -48,6 +58,8 @@ export function ChainTilesModal({
   openImageHrefFor,
   metaByAnnotationId: metaOverride,
   metaLoading: metaLoadingOverride,
+  fullPageHref,
+  chainLoading,
 }: Props) {
   const chain = useMemo(() => {
     if (!show || !chainId) return null;
@@ -101,12 +113,14 @@ export function ChainTilesModal({
   const [shareCopied, setShareCopied] = useState(false);
   const shareChain = useCallback(() => {
     if (!chain) return;
-    const url = new URL(window.location.href);
-    url.searchParams.set('chain', chain.primaryId);
+    const url = fullPageHref
+      ? new URL(fullPageHref, window.location.origin)
+      : new URL(window.location.href);
+    if (!fullPageHref) url.searchParams.set('chain', chain.primaryId);
     navigator.clipboard.writeText(url.toString());
     setShareCopied(true);
     window.setTimeout(() => setShareCopied(false), 1500);
-  }, [chain]);
+  }, [chain, fullPageHref]);
 
   return (
     <Dialog open={show} onOpenChange={(o) => !o && onHide()}>
@@ -150,6 +164,24 @@ export function ChainTilesModal({
           </DialogTitle>
           {chain && (
             <div className='flex items-center gap-2 self-center'>
+              {fullPageHref && (
+                <a
+                  href={fullPageHref}
+                  target='_blank'
+                  rel='noopener noreferrer'
+                  title='Open this chain in the full chain viewer'
+                  className='inline-flex items-center gap-1'
+                  style={{
+                    whiteSpace: 'nowrap',
+                    color: '#ff8c1a',
+                    fontSize: 13,
+                    textDecoration: 'underline',
+                  }}
+                >
+                  <ExternalLink size={14} strokeWidth={2.5} />
+                  <span>Open full view</span>
+                </a>
+              )}
               <button
                 type='button'
                 onClick={shareChain}
@@ -235,7 +267,7 @@ export function ChainTilesModal({
             )
           ) : (
             <div className='p-6 text-center text-muted-foreground'>
-              No chain selected.
+              {chainLoading ? 'Loading chain…' : 'No chain selected.'}
             </div>
           )}
         </DialogBody>
