@@ -23,7 +23,7 @@ import type {
   ImageNeighbourType,
   ImageType,
 } from '../schemaTypes';
-import { useActiveTimeTracker } from '../useActiveTimeTracker';
+import { useOnScreenTimeTracker } from '../useActiveTimeTracker';
 import { useEnsureFalsePositiveCategory } from '../useEnsureFalsePositiveCategory';
 import { IndividualIdMapPair } from './IndividualIdMapPair';
 import { DeleteAnnotationDialog } from './components/DeleteAnnotationDialog';
@@ -947,10 +947,9 @@ export function IndividualIdHarness({
   const reportedPairsRef = useRef<Set<string>>(new Set());
   const pairShownAtRef = useRef<number>(Date.now());
   const pairWaitingMsRef = useRef<number | null>(null);
-  // Elapsed time is the wrong measure here: a pair of 200 buffalo can honestly
-  // take half an hour, so any cap loose enough for it would also absorb a
-  // lunch break. This counts only time between interactions.
-  const activeTime = useActiveTimeTracker();
+  // Time on screen, not time between clicks: studying a pair before touching
+  // it is part of the work.
+  const activeTime = useOnScreenTimeTracker();
 
   const reportPairCompleted = useCallback(() => {
     const pairKey = currentPairKeyRef.current;
