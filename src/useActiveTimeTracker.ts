@@ -5,10 +5,7 @@ import { useCallback, useEffect, useMemo, useRef } from 'react';
  * it was open.
  *
  * Elapsed time is accumulated between user interactions; any gap longer than
- * the idle threshold is treated as away-from-keyboard and excluded. That
- * matters for long, high-variance tasks — an image pair holding 200 animals
- * can legitimately take half an hour, so a cap loose enough to be fair to it
- * would also swallow a lunch break.
+ * the idle threshold is treated as away-from-keyboard and excluded.
  *
  * The species labelling workflow instead records plain wall-clock between the
  * task becoming visible and being submitted, bounded by a tight per-task cap
@@ -77,6 +74,51 @@ export function useActiveTimeTracker(
     const total = read();
     accumulatedRef.current = 0;
     lastTickRef.current = Date.now();
+    return total;
+  }, [read]);
+
+  return useMemo(() => ({ read, reset }), [read, reset]);
+}
+
+function isPageVisible(): boolean {
+  return document.visibilityState !== 'hidden';
+}
+
+// Counts the time the work is on screen, with or without interaction; only a
+// hidden tab is left out. For tasks where studying before acting is the work.
+export function useOnScreenTimeTracker(): ActiveTimeTracker {
+  const accumulatedRef = useRef(0);
+  const visibleSinceRef = useRef<number | null>(
+    isPageVisible() ? Date.now() : null,
+  );
+
+  const settle = useCallback(() => {
+    if (visibleSinceRef.current === null) return;
+    const now = Date.now();
+    const delta = now - visibleSinceRef.current;
+    if (delta > 0) accumulatedRef.current += delta;
+    visibleSinceRef.current = now;
+  }, []);
+
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      settle();
+      visibleSinceRef.current = isPageVisible() ? Date.now() : null;
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () =>
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, [settle]);
+
+  const read = useCallback(() => {
+    settle();
+    return Math.min(Math.round(accumulatedRef.current), MAX_ACTIVE_MS);
+  }, [settle]);
+
+  const reset = useCallback(() => {
+    const total = read();
+    accumulatedRef.current = 0;
+    visibleSinceRef.current = isPageVisible() ? Date.now() : null;
     return total;
   }, [read]);
 
