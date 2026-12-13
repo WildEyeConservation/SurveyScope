@@ -318,6 +318,7 @@ export default function AnnotationSetResults({
               surveyArea: anno.onEffort ? 'inside' : 'outside',
               latitude: anno.image.latitude,
               longitude: anno.image.longitude,
+              altitudeAglM: anno.image.altitude_agl ?? '',
               ...(includeDistance
                 ? {
                     perpendicularDistanceM: formatDistance(
